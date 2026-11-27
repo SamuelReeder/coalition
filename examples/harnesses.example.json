@@ -1,0 +1,34 @@
+{
+  "harnesses": {
+    "aider": {
+      "exe": "aider",
+      "prompt_via": "flag",
+      "prompt_flag": "--message",
+      "invoke": ["--yes-always", "--no-auto-commits"],
+      "model_args": ["--model", "{model}"],
+      "output_format": "text"
+    },
+    "goose": {
+      "exe": "goose",
+      "prompt_via": "flag",
+      "prompt_flag": "--text",
+      "invoke": ["run"],
+      "resume": ["run", "--resume", "--name", "{session_id}"],
+      "output_format": "text"
+    },
+    "custom-json-cli": {
+      "exe": "my-agent-cli",
+      "prompt_via": "stdin",
+      "invoke": ["exec", "--json", "--auto-approve"],
+      "resume": ["exec", "--resume", "{session_id}", "--json", "--auto-approve"],
+      "model_args": ["--model", "{model}"],
+      "effort_args": ["--effort", "{effort}"],
+      "read_only_args": ["--read-only"],
+      "output_format": "json",
+      "session_id_keys": ["session_id", "conversation_id", "id"],
+      "result_keys": ["result", "response", "text", "output"],
+      "model_keys": ["model", "model_id"],
+      "skill_dir": "~/.my-agent-cli/skills/coalition"
+    }
+  }
+}

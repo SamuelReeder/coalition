@@ -57,6 +57,47 @@ and parses each CLI harness on Linux, macOS, WSL, and Windows.
   - Linux/macOS/WSL: `~/.nvm/versions/node/<ver>/bin/codex` or `PATH`
   - Windows: `%LOCALAPPDATA%\Programs\OpenAI\Codex\codex.exe` (preferred over `.cmd` shims)
 
+## Built-In Declarative Harnesses
+
+In addition to the three native adapters (`agy`, `claude`, `codex`), Coalition
+ships built-in declarative adapters for:
+- **`gemini`** (`gemini -p "" --output-format json --yolo`, prompt via stdin, `--resume {session_id}`, `--model {model}`)
+- **`opencode`** (`opencode run --format json <prompt>`, JSONL output, `--session {session_id}`, `--model {model}`)
+- **`copilot`** (`copilot --allow-all-tools -p <prompt>`, text output, `--model {model}`)
+
+## Adding Any Custom CLI (`harnesses.json`)
+
+Coalition automatically merges custom harness adapters from (in increasing
+priority order):
+1. `~/.config/coalition/harnesses.json` (Windows: `%APPDATA%\coalition\harnesses.json`)
+2. `<repo-root>/.coalition/harnesses.json`
+3. `$COALITION_HARNESSES_FILE`
+4. `--harnesses-file <path>`
+
+Example entry:
+```json
+{
+  "harnesses": {
+    "my-cli": {
+      "exe": "my-cli",
+      "prompt_via": "stdin",
+      "invoke": ["run", "--json"],
+      "resume": ["run", "--resume", "{session_id}", "--json"],
+      "model_args": ["--model", "{model}"],
+      "effort_args": ["--effort", "{effort}"],
+      "read_only_args": ["--read-only"],
+      "output_format": "json",
+      "session_id_keys": ["session_id", "id"],
+      "result_keys": ["result", "response", "text"],
+      "model_keys": ["model"],
+      "skill_dir": "~/.my-cli/skills/coalition"
+    }
+  }
+}
+```
+Supported `prompt_via` values: `"stdin"`, `"arg"`, `"flag"` (with `prompt_flag`, default `"-p"`).
+Supported `output_format` values: `"json"`, `"jsonl"`, `"text"` (raw stdout as final message).
+
 ## Environment Variables
 
 **User overrides:**
@@ -65,8 +106,9 @@ and parses each CLI harness on Linux, macOS, WSL, and Windows.
   `%LOCALAPPDATA%\coalition\<repo>-<hash>` on Windows). Canonical repo root is
   resolved via `git rev-parse --git-common-dir`, so commands run inside linked
   worktrees automatically resolve to the same `state_dir`.
-- `COALITION_AGY_BIN`, `COALITION_CLAUDE_BIN`, `COALITION_CODEX_BIN`: Override
-  auto-resolved executable paths.
+- `COALITION_HARNESSES_FILE`: Path to an extra `harnesses.json` adapter file.
+- `COALITION_<HARNESS>_BIN`: Override auto-resolved executable path for any
+  harness (e.g., `COALITION_CLAUDE_BIN`, `COALITION_MY_CLI_BIN`).
 
 **Injected into every spawned worker:**
 - `COALITION_STATE_DIR`, `COALITION_JOB_ID`, `COALITION_JOB_NAME`,

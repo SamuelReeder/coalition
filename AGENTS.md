@@ -26,7 +26,16 @@ When a user asks you to install `coalition` on their machine:
    python3 -m unittest discover -s tests -v
    ```
 
-3. **Report back concisely**:
+3. **Adding a custom CLI harness (if requested)**:
+   - Run `<cli> --help` to identify non-interactive prompt flags, model flags,
+     optional resume flags, and output format (`json`, `jsonl`, or `text`).
+   - Add an entry to `~/.config/coalition/harnesses.json` (or
+     `.coalition/harnesses.json` for a single repo), following
+     `examples/harnesses.example.json`.
+   - Verify with `python3 skill/scripts/orchestrate.py discover` and
+     `preflight <name>:<model>`.
+
+4. **Report back concisely**:
    - Which skill paths were installed.
    - Which harnesses (`agy`, `claude`, `codex`) were detected by `discover`.
    - Test suite pass/fail count.

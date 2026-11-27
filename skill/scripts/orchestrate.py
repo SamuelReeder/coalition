@@ -236,11 +236,106 @@ def kill_process_tree(pid: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# CLI discovery
+# Pluggable Harness Registry & CLI discovery
 # ---------------------------------------------------------------------------
 
+BUILTIN_HARNESSES: dict[str, dict[str, Any]] = {
+    "agy": {
+        "exe": "agy",
+        "native": True,
+        "skill_dir": "~/.gemini/config/skills/coalition",
+    },
+    "claude": {
+        "exe": "claude",
+        "native": True,
+        "skill_dir": "~/.claude/skills/coalition",
+    },
+    "codex": {
+        "exe": "codex",
+        "native": True,
+        "skill_dir": "~/.codex/skills/coalition",
+    },
+    "gemini": {
+        "exe": "gemini",
+        "prompt_via": "stdin",
+        "invoke": ["-p", "", "--output-format", "json", "--yolo"],
+        "resume": ["-p", "", "--resume", "{session_id}", "--output-format", "json", "--yolo"],
+        "model_args": ["--model", "{model}"],
+        "read_only_args": ["--approval-mode", "plan"],
+        "output_format": "json",
+        "session_id_keys": ["session_id", "sessionId", "id"],
+        "result_keys": ["response", "result", "text", "output"],
+        "model_keys": ["model", "model_id"],
+        "skill_dir": "~/.gemini/skills/coalition",
+    },
+    "opencode": {
+        "exe": "opencode",
+        "prompt_via": "arg",
+        "invoke": ["run", "--format", "json"],
+        "resume": ["run", "--session", "{session_id}", "--format", "json"],
+        "model_args": ["--model", "{model}"],
+        "output_format": "jsonl",
+        "session_id_keys": ["sessionID", "session_id", "id"],
+        "result_keys": ["text", "content", "result", "response"],
+        "model_keys": ["model", "modelID", "model_id"],
+        "skill_dir": "~/.config/opencode/skills/coalition",
+    },
+    "copilot": {
+        "exe": "copilot",
+        "prompt_via": "flag",
+        "prompt_flag": "-p",
+        "invoke": ["--allow-all-tools"],
+        "model_args": ["--model", "{model}"],
+        "output_format": "text",
+        "skill_dir": "~/.copilot/skills/coalition",
+    },
+}
 
-def _windows_candidates(harness: str) -> list[Path]:
+
+def default_user_harnesses_path() -> Path:
+    if IS_WINDOWS:
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "coalition"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "coalition"
+    return base / "harnesses.json"
+
+
+def load_harness_registry(
+    repo_root: Path | None = None, harnesses_file: str | None = None
+) -> dict[str, dict[str, Any]]:
+    """Load built-in harnesses merged with user, repo, env, and CLI harnesses.json."""
+    reg: dict[str, dict[str, Any]] = {
+        name: {**cfg, "source": "builtin"} for name, cfg in BUILTIN_HARNESSES.items()
+    }
+    sources: list[Path] = [default_user_harnesses_path()]
+    if repo_root:
+        sources.append(repo_root / ".coalition" / "harnesses.json")
+    env_file = os.environ.get("COALITION_HARNESSES_FILE")
+    if env_file:
+        sources.append(Path(env_file).expanduser())
+    if harnesses_file:
+        sources.append(Path(harnesses_file).expanduser())
+
+    for src in sources:
+        if not src.is_file():
+            continue
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise SystemExit(f"Invalid harnesses config in {src}: expected a JSON object")
+        entries = raw.get("harnesses") if isinstance(raw.get("harnesses"), dict) else raw
+        for name, cfg in entries.items():
+            if not isinstance(cfg, dict):
+                continue
+            key = name.strip().lower()
+            merged = {**reg.get(key, {}), **cfg, "source": str(src)}
+            # If a user overrides a native harness with custom invoke args, disable native shortcut
+            if "invoke" in cfg and "native" not in cfg:
+                merged["native"] = False
+            reg[key] = merged
+    return reg
+
+
+def _windows_candidates(harness: str, exe_name: str) -> list[Path]:
     home = Path.home()
     local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
     roaming_app = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
@@ -262,46 +357,55 @@ def _windows_candidates(harness: str) -> list[Path]:
             home / ".local" / "bin" / "codex.exe",
             roaming_app / "npm" / "codex.cmd",
         ]
-    return []
+    return [
+        home / ".local" / "bin" / f"{exe_name}.exe",
+        local_app / "Microsoft" / "WinGet" / "Links" / f"{exe_name}.exe",
+        roaming_app / "npm" / f"{exe_name}.cmd",
+    ]
 
 
-def _posix_candidates(harness: str) -> list[Path]:
+def _posix_candidates(exe_name: str) -> list[Path]:
     home = Path.home()
     candidates = [
-        home / ".local" / "bin" / harness,
-        Path("/usr/local/bin") / harness,
-        Path("/usr/bin") / harness,
+        home / ".local" / "bin" / exe_name,
+        Path("/usr/local/bin") / exe_name,
+        Path("/usr/bin") / exe_name,
     ]
     nvm_dir = home / ".nvm" / "versions" / "node"
     if nvm_dir.is_dir():
         for ver in sorted(nvm_dir.iterdir(), reverse=True):
-            candidates.append(ver / "bin" / harness)
+            candidates.append(ver / "bin" / exe_name)
     return candidates
 
 
-def resolve_harness_exe(harness: str) -> str | None:
-    env_val = os.environ.get(f"COALITION_{harness.upper()}_BIN") or os.environ.get(f"MHO_{harness.upper()}_BIN")
+def resolve_harness_exe(harness: str, adapter: dict[str, Any] | None = None) -> str | None:
+    env_key = re.sub(r"[^A-Z0-9]+", "_", harness.upper())
+    env_val = os.environ.get(f"COALITION_{env_key}_BIN") or os.environ.get(f"MHO_{env_key}_BIN")
     if env_val:
         p = Path(env_val).expanduser()
         if p.exists():
             return str(p)
-    found = shutil.which(harness)
+    exe_spec = str((adapter or {}).get("exe") or harness)
+    exe_path = Path(exe_spec).expanduser()
+    if exe_path.is_file():
+        return str(exe_path.resolve())
+    found = shutil.which(exe_spec)
     if IS_WINDOWS:
         # Prefer native .exe over .cmd shims (avoids cmd.exe 8KB limit & metachar issues)
         if found and found.lower().endswith(".exe"):
             return found
-        for c in _windows_candidates(harness):
+        for c in _windows_candidates(harness, exe_spec):
             if c.is_file() and c.suffix.lower() == ".exe":
                 return str(c)
         if found:
             return found
-        for c in _windows_candidates(harness):
+        for c in _windows_candidates(harness, exe_spec):
             if c.is_file():
                 return str(c)
         return None
     if found:
         return found
-    for c in _posix_candidates(harness):
+    for c in _posix_candidates(exe_spec):
         if c.is_file():
             return str(c)
     return None
@@ -398,6 +502,16 @@ def create_worktree(repo_root: Path, wt_path: Path, branch: str, base_ref: str) 
 # ---------------------------------------------------------------------------
 
 
+def _expand_template(tokens: list[str], mapping: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for tok in tokens:
+        s = str(tok)
+        for k, v in mapping.items():
+            s = s.replace("{" + k + "}", v)
+        out.append(s)
+    return out
+
+
 def build_harness_command(
     *,
     harness: str,
@@ -412,9 +526,12 @@ def build_harness_command(
     extra_args: list[str],
     skip_git_check: bool = False,
     read_only: bool = False,
+    adapter: dict[str, Any] | None = None,
 ) -> tuple[list[str], str | None]:
     """Return (argv, stdin_text) for the given harness and turn."""
-    if harness == "codex":
+    use_native = (adapter or {}).get("native", harness in ("codex", "claude", "agy"))
+
+    if use_native and harness == "codex":
         last_msg_path = turn_dir / "codex_last_message.txt"
         perm_flags = ["-s", "read-only"] if read_only else ["--dangerously-bypass-approvals-and-sandbox"]
         if session_id:
@@ -441,7 +558,7 @@ def build_harness_command(
             argv.append("-")
         return argv, prompt
 
-    if harness == "claude":
+    if use_native and harness == "claude":
         argv = [exe, "-p"]
         if session_id:
             argv += ["--resume", session_id]
@@ -456,7 +573,7 @@ def build_harness_command(
         argv += extra_args
         return argv, prompt
 
-    if harness == "agy":
+    if use_native and harness == "agy":
         effective_prompt = prompt
         # Avoid Windows command-line limits (32KB CreateProcess / 8KB .cmd shim)
         max_inline = 4000 if (IS_WINDOWS and exe.lower().endswith(".cmd")) else 20000
@@ -487,20 +604,74 @@ def build_harness_command(
         argv += extra_args
         return argv, None
 
-    raise ValueError(f"Unsupported harness: {harness}")
+    # Declarative adapter (built-in gemini/opencode/copilot or custom harnesses.json)
+    cfg = adapter or BUILTIN_HARNESSES.get(harness)
+    if not cfg:
+        raise ValueError(f"Unknown harness '{harness}'. Register it in harnesses.json.")
+
+    prompt_via = str(cfg.get("prompt_via", "stdin")).lower()
+    effective_prompt = prompt
+    if prompt_via in ("arg", "flag") and IS_WINDOWS:
+        max_inline = 4000 if exe.lower().endswith(".cmd") else 20000
+        if len(prompt) > max_inline:
+            prompt_file = turn_dir / "prompt_input.md"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            effective_prompt = (
+                f"Read and execute the complete task instructions in {prompt_file}. "
+                "Do not skip any requirements."
+            )
+
+    mapping = {
+        "cwd": str(cwd),
+        "model": model or "",
+        "effort": effort or "",
+        "timeout": str(timeout_s),
+        "session_id": session_id or "",
+        "prompt": effective_prompt,
+    }
+    if session_id and cfg.get("resume"):
+        base_tokens = list(cfg["resume"])
+    else:
+        base_tokens = list(cfg.get("invoke") or [])
+
+    has_prompt_placeholder = any("{prompt}" in str(t) for t in base_tokens)
+    argv = [exe, *_expand_template(base_tokens, mapping)]
+    if model and cfg.get("model_args"):
+        argv += _expand_template(list(cfg["model_args"]), mapping)
+    if effort and cfg.get("effort_args"):
+        argv += _expand_template(list(cfg["effort_args"]), mapping)
+    if read_only and cfg.get("read_only_args"):
+        argv += _expand_template(list(cfg["read_only_args"]), mapping)
+    argv += extra_args
+
+    if prompt_via == "stdin":
+        return argv, prompt
+    if prompt_via == "flag":
+        if not has_prompt_placeholder:
+            argv += [str(cfg.get("prompt_flag", "-p")), effective_prompt]
+        return argv, None
+    if prompt_via == "arg":
+        if not has_prompt_placeholder:
+            argv.append(effective_prompt)
+        return argv, None
+    raise ValueError(f"Unsupported prompt_via '{prompt_via}' for harness '{harness}'")
 
 
 def redact_argv(argv: list[str]) -> list[str]:
-    """Redact inline -p prompt strings so result.json stays compact."""
+    """Redact inline prompt strings so result.json stays compact."""
     out: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
-        out.append(tok)
-        if tok == "-p" and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+        if tok in ("-p", "--prompt") and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+            out.append(tok)
             out.append(f"<prompt: {len(argv[i + 1])} chars>")
             i += 2
             continue
+        if len(tok) > 300 and i > 0:
+            out.append(f"<arg: {len(tok)} chars>")
+        else:
+            out.append(tok)
         i += 1
     return out
 
@@ -551,7 +722,9 @@ def check_model_mismatch(requested: str | None, reported: str | None) -> bool:
     return True
 
 
-def parse_harness_output(harness: str, stdout_text: str, turn_dir: Path) -> dict[str, Any]:
+def parse_harness_output(
+    harness: str, stdout_text: str, turn_dir: Path, adapter: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Extract session_id, model_reported, final_text, is_error, parse_ok."""
     parsed: dict[str, Any] = {
         "session_id": None,
@@ -560,8 +733,10 @@ def parse_harness_output(harness: str, stdout_text: str, turn_dir: Path) -> dict
         "is_error": False,
         "parse_ok": False,
     }
+    cfg = adapter or BUILTIN_HARNESSES.get(harness) or {}
+    use_native = cfg.get("native", harness in ("codex", "claude", "agy"))
 
-    if harness == "codex":
+    if use_native and harness == "codex":
         last_msg_path = turn_dir / "codex_last_message.txt"
         events: list[dict[str, Any]] = []
         for line in stdout_text.splitlines():
@@ -602,18 +777,66 @@ def parse_harness_output(harness: str, stdout_text: str, turn_dir: Path) -> dict
         parsed["final_text"] = last_agent_text
         return parsed
 
+    output_fmt = str(cfg.get("output_format", "json")).lower()
+    sess_keys = tuple(cfg.get("session_id_keys") or ("session_id", "conversation_id", "conversationId", "sessionId", "id"))
+    res_keys = tuple(cfg.get("result_keys") or ("result", "response", "text", "output", "message", "content"))
+    mod_keys = tuple(cfg.get("model_keys") or ("model", "model_id", "modelId"))
+
+    if not use_native and output_fmt == "text":
+        parsed["parse_ok"] = True
+        parsed["final_text"] = stdout_text.strip()
+        return parsed
+
+    if not use_native and output_fmt == "jsonl":
+        events = []
+        for line in stdout_text.splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    events.append(ev)
+            except json.JSONDecodeError:
+                continue
+        if not events:
+            parsed["final_text"] = stdout_text.strip()[-4000:]
+            return parsed
+        parsed["parse_ok"] = True
+        last_text = ""
+        for ev in events:
+            if not parsed["session_id"]:
+                for k in sess_keys:
+                    if ev.get(k):
+                        parsed["session_id"] = str(ev[k])
+                        break
+            if not parsed["model_reported"]:
+                for k in mod_keys:
+                    if ev.get(k):
+                        parsed["model_reported"] = str(ev[k])
+                        break
+            if ev.get("is_error") or ev.get("error"):
+                parsed["is_error"] = True
+            for k in res_keys:
+                val = ev.get(k)
+                if isinstance(val, str) and val.strip():
+                    last_text = val
+                    break
+        parsed["final_text"] = last_text
+        return parsed
+
     data = _extract_last_json_object(stdout_text)
     if data is None:
         parsed["final_text"] = stdout_text.strip()[-4000:]
         return parsed
 
     parsed["parse_ok"] = True
-    for key in ("session_id", "conversation_id", "conversationId", "sessionId", "id"):
+    for key in sess_keys:
         if data.get(key):
             parsed["session_id"] = str(data[key])
             break
 
-    if harness == "claude":
+    if use_native and harness == "claude":
         parsed["final_text"] = str(data.get("result") or "")
         parsed["is_error"] = bool(data.get("is_error", False))
         model_usage = data.get("modelUsage")
@@ -624,13 +847,13 @@ def parse_harness_output(harness: str, stdout_text: str, turn_dir: Path) -> dict
         if data.get("total_cost_usd") is not None:
             parsed["cost_usd"] = data["total_cost_usd"]
     else:
-        for key in ("result", "response", "text", "output", "message", "content"):
+        for key in res_keys:
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 parsed["final_text"] = val
                 break
         parsed["is_error"] = bool(data.get("is_error") or data.get("error"))
-        for key in ("model", "model_id", "modelId"):
+        for key in mod_keys:
             if data.get(key):
                 parsed["model_reported"] = str(data[key])
                 break
@@ -858,6 +1081,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         extra_args=extra_args,
         skip_git_check=skip_git_check,
         read_only=read_only,
+        adapter=job.get("adapter"),
     )
 
     env = os.environ.copy()
@@ -940,7 +1164,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
 
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
-    parsed = parse_harness_output(harness, stdout_text, turn_dir)
+    parsed = parse_harness_output(harness, stdout_text, turn_dir, adapter=job.get("adapter"))
 
     final_msg_path = turn_dir / "final_message.txt"
     final_msg_path.write_text(parsed.get("final_text", ""), encoding="utf-8")
@@ -1076,14 +1300,22 @@ def _launch_supervisor(state_dir: Path, job_id: str, turn_idx: int) -> int:
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).expanduser().resolve() if getattr(args, "cwd", None) else Path.cwd().resolve()
+    repo_root = git_repo_root(cwd)
+    registry = load_harness_registry(repo_root=repo_root, harnesses_file=getattr(args, "harnesses_file", None))
     result: dict[str, Any] = {
         "platform": platform.system(),
         "python": platform.python_version(),
+        "user_harnesses_file": str(default_user_harnesses_path()),
         "harnesses": {},
     }
-    for h in ("agy", "claude", "codex"):
-        exe = resolve_harness_exe(h)
-        entry: dict[str, Any] = {"available": bool(exe), "exe": exe}
+    for h, cfg in registry.items():
+        exe = resolve_harness_exe(h, adapter=cfg)
+        entry: dict[str, Any] = {
+            "available": bool(exe),
+            "exe": exe,
+            "source": cfg.get("source", "builtin"),
+        }
         if exe:
             entry["version"] = probe_version(exe)
             if h == "agy" and args.list_models:
@@ -1097,7 +1329,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
-def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> dict[str, Any]:
+def _preflight_one(
+    idx: int,
+    raw_spec: str,
+    tmp_path: Path,
+    timeout_s: int,
+    registry: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
     probe_prompt = (
         "Preflight check: respond with exactly the single word OK and nothing else. "
         "Do not run any tools or edit any files."
@@ -1106,7 +1344,16 @@ def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> d
     harness = parts[0].strip().lower()
     model = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
     effort = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
-    exe = resolve_harness_exe(harness)
+    adapter = registry.get(harness)
+    if not adapter:
+        known = ", ".join(sorted(registry.keys()))
+        return {
+            "spec": raw_spec,
+            "harness": harness,
+            "ok": False,
+            "error": f"unknown harness '{harness}' (known: {known})",
+        }
+    exe = resolve_harness_exe(harness, adapter=adapter)
     if not exe:
         return {"spec": raw_spec, "harness": harness, "ok": False, "error": f"{harness} executable not found"}
     turn_dir = tmp_path / f"{idx:02d}-{slugify(raw_spec, 24)}"
@@ -1123,6 +1370,7 @@ def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> d
         session_id=None,
         extra_args=[],
         skip_git_check=True,
+        adapter=adapter,
     )
     t0 = time.monotonic()
     try:
@@ -1135,7 +1383,7 @@ def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> d
             timeout=timeout_s,
         )
         elapsed = round(time.monotonic() - t0, 2)
-        parsed = parse_harness_output(harness, res.stdout or "", turn_dir)
+        parsed = parse_harness_output(harness, res.stdout or "", turn_dir, adapter=adapter)
         model_reported = parsed.get("model_reported")
         mismatch = check_model_mismatch(model, model_reported)
         ok = (
@@ -1167,11 +1415,17 @@ def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> d
 
 def cmd_preflight(args: argparse.Namespace) -> int:
     """Verify one or more harness:model[:effort] specs in parallel."""
+    cwd = Path(args.cwd).expanduser().resolve() if getattr(args, "cwd", None) else Path.cwd().resolve()
+    repo_root = git_repo_root(cwd)
+    registry = load_harness_registry(repo_root=repo_root, harnesses_file=getattr(args, "harnesses_file", None))
     specs = args.spec
     with tempfile.TemporaryDirectory(prefix="coalition-preflight-") as tmpdir:
         tmp_path = Path(tmpdir)
         with ThreadPoolExecutor(max_workers=min(len(specs), 6)) as pool:
-            futs = [pool.submit(_preflight_one, i, s, tmp_path, args.timeout) for i, s in enumerate(specs)]
+            futs = [
+                pool.submit(_preflight_one, i, s, tmp_path, args.timeout, registry)
+                for i, s in enumerate(specs)
+            ]
             results = [f.result() for f in futs]
     print(json.dumps({"preflight": results, "all_ok": all(r["ok"] for r in results)}, indent=2))
     return 0 if all(r["ok"] for r in results) else 1
@@ -1256,9 +1510,19 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         else default_state_dir(repo_root or repo_or_cwd)
     )
 
-    exe = resolve_harness_exe(args.harness)
+    harness_name = args.harness.strip().lower()
+    registry = load_harness_registry(repo_root=repo_root, harnesses_file=getattr(args, "harnesses_file", None))
+    adapter = registry.get(harness_name)
+    if not adapter:
+        known = ", ".join(sorted(registry.keys()))
+        raise SystemExit(
+            f"Unknown harness '{harness_name}'. Known harnesses: {known}. "
+            "Register custom CLIs in ~/.config/coalition/harnesses.json or .coalition/harnesses.json."
+        )
+
+    exe = resolve_harness_exe(harness_name, adapter=adapter)
     if not exe:
-        raise SystemExit(f"Harness '{args.harness}' executable not found. Run 'discover' to check paths.")
+        raise SystemExit(f"Harness '{harness_name}' executable not found. Run 'discover' to check paths.")
 
     prompt = _resolve_prompt(args)
     if args.terse:
@@ -1290,8 +1554,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     job_record = {
         "job_id": job_id,
         "name": args.name or name_slug,
-        "harness": args.harness,
+        "harness": harness_name,
         "exe": exe,
+        "adapter": adapter,
         "model": args.model,
         "effort": args.effort,
         "timeout_s": args.timeout,
@@ -1538,8 +1803,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
     cwd = Path(job["cwd"])
     live_git = git_verify_state(cwd, job.get("base_commit")) if cwd.exists() else {"exists": False}
 
-    # Deduplicate verbose nested git_verification fields to save orchestrator context tokens
-    job_compact = {k: v for k, v in job.items() if k != "git_verification"}
+    # Deduplicate verbose nested fields to save orchestrator context tokens
+    job_compact = {k: v for k, v in job.items() if k not in ("git_verification", "adapter")}
     turn_result = read_json(result_path) if result_path.is_file() else None
     if isinstance(turn_result, dict):
         turn_result = {k: v for k, v in turn_result.items() if k != "git_verification"}
@@ -1800,19 +2065,24 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # discover
-    sp = sub.add_parser("discover", help="Resolve agy, claude, codex executables and versions")
+    sp = sub.add_parser("discover", help="Resolve all registered harness executables and versions")
     sp.add_argument("--list-models", action="store_true", help="Also run 'agy models'")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--harnesses-file", default=None, help="Extra harnesses.json adapter config file")
     sp.set_defaults(func=cmd_discover)
 
     # preflight
     sp = sub.add_parser("preflight", help="Verify pinned harness:model[:effort] specs in parallel")
     sp.add_argument("spec", nargs="+", help="Format: harness[:model[:effort]]")
     sp.add_argument("--timeout", type=int, default=60, help="Per-spec timeout in seconds (default: 60)")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--harnesses-file", default=None, help="Extra harnesses.json adapter config file")
     sp.set_defaults(func=cmd_preflight)
 
     # spawn
     sp = sub.add_parser("spawn", help="Launch a headless worker (async by default)")
-    sp.add_argument("--harness", required=True, choices=["agy", "claude", "codex"])
+    sp.add_argument("--harness", required=True, help="Registered harness name (built-in or from harnesses.json)")
+    sp.add_argument("--harnesses-file", default=None, help="Extra harnesses.json adapter config file")
     sp.add_argument("--model", default=None, help="Pinned model ID")
     sp.add_argument("--effort", default=None, help="Reasoning effort (low|medium|high|...)")
     sp.add_argument("--name", default=None, help="Short human-readable worker name")

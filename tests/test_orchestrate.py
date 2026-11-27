@@ -240,6 +240,123 @@ class CoalitionOrchestratorTests(unittest.TestCase):
         self._orch("cleanup", jid_a, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
         self._orch("cleanup", jid_b, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
 
+    def test_custom_pluggable_harnesses_json_and_text(self) -> None:
+        mock_json_cli = _make_mock_cli(
+            self.td,
+            "mock-custom-json",
+            """#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+is_resume = "--resume" in sys.argv
+fname = "custom_t2.txt" if is_resume else "custom_t1.txt"
+Path(fname).write_text(prompt, encoding="utf-8")
+if Path(".git").exists():
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "commit", "-m", fname], check=True, stdout=subprocess.DEVNULL)
+print(json.dumps({
+    "conv_id": "custom-sess-42",
+    "reply": f"Custom JSON {fname}",
+    "model_id": "custom-model-v1",
+}))
+""",
+        )
+        mock_text_cli = _make_mock_cli(
+            self.td,
+            "mock-custom-text",
+            """#!/usr/bin/env python3
+import sys
+print("TEXT_OK:" + sys.argv[-1])
+""",
+        )
+        cfg_path = self.td / "harnesses.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "harnesses": {
+                        "my-json": {
+                            "exe": str(mock_json_cli),
+                            "prompt_via": "stdin",
+                            "invoke": ["run", "--json"],
+                            "resume": ["run", "--resume", "{session_id}", "--json"],
+                            "model_args": ["--model", "{model}"],
+                            "output_format": "json",
+                            "session_id_keys": ["conv_id"],
+                            "result_keys": ["reply"],
+                            "model_keys": ["model_id"],
+                        },
+                        "my-text": {
+                            "exe": str(mock_text_cli),
+                            "prompt_via": "arg",
+                            "invoke": ["--non-interactive"],
+                            "output_format": "text",
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # discover lists both built-ins and custom harnesses
+        disc = json.loads(self._orch("discover", "--harnesses-file", str(cfg_path)).stdout)
+        self.assertIn("gemini", disc["harnesses"])
+        self.assertIn("opencode", disc["harnesses"])
+        self.assertTrue(disc["harnesses"]["my-json"]["available"])
+        self.assertTrue(disc["harnesses"]["my-text"]["available"])
+
+        # preflight both custom harnesses in parallel
+        pf = json.loads(
+            self._orch(
+                "preflight", "my-json:custom-model-v1", "my-text", "--harnesses-file", str(cfg_path)
+            ).stdout
+        )
+        self.assertTrue(pf["all_ok"], pf)
+
+        # spawn + resume custom JSON harness (note: resume works WITHOUT passing --harnesses-file!)
+        sp = json.loads(
+            self._orch(
+                "spawn",
+                "--harness", "my-json",
+                "--model", "custom-model-v1",
+                "--harnesses-file", str(cfg_path),
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--wait",
+                "--prompt", "Turn 1 custom",
+            ).stdout
+        )
+        self.assertEqual(sp["status"], "completed")
+        jid = sp["job_id"]
+        res = json.loads(
+            self._orch(
+                "resume", jid, "--wait", "--state-dir", str(self.state_dir), "--prompt", "Turn 2 custom"
+            ).stdout
+        )
+        self.assertEqual(res["status"], "completed")
+        col = json.loads(self._orch("collect", jid, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(col["git_verification"]["commits_ahead"], 2)
+        self.assertIn("Custom JSON custom_t2.txt", col["final_message"])
+        self._orch("cleanup", jid, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
+        # spawn text-only harness in read-only mode
+        sp_txt = json.loads(
+            self._orch(
+                "spawn",
+                "--harness", "my-text",
+                "--harnesses-file", str(cfg_path),
+                "--read-only",
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--wait",
+                "--prompt", "HelloText",
+            ).stdout
+        )
+        self.assertEqual(sp_txt["status"], "completed")
+        col_txt = json.loads(
+            self._orch("collect", sp_txt["job_id"], "--state-dir", str(self.state_dir)).stdout
+        )
+        self.assertIn("TEXT_OK:HelloText", col_txt["final_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

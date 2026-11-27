@@ -1,12 +1,13 @@
 ---
 name: coalition
 description: >-
-  Orchestrate parallel subagent workers across multiple local AI CLI harnesses
-  (Antigravity `agy`, Claude Code `claude`, and Codex CLI `codex`) with pinned
-  models, automatic git worktree isolation, async dispatch, session resume,
-  shared inter-agent message board, and verified diff/commit collection. Use
-  when the user asks you to act as an orchestrator and delegate tasks across
-  their local AI CLI subscriptions or specific models.
+  Orchestrate parallel subagent workers across any local AI CLI harnesses
+  (built-in: `claude`, `codex`, `agy`, `gemini`, `opencode`, `copilot`, plus
+  any custom CLI registered in `harnesses.json`) with pinned models, automatic
+  git worktree isolation, async dispatch, session resume, shared inter-agent
+  message board, and verified diff/commit collection. Use when the user asks
+  you to act as an orchestrator and delegate tasks across their local AI CLI
+  subscriptions or specific models.
 ---
 
 # Coalition — Multi-Harness Orchestrator
@@ -14,8 +15,7 @@ description: >-
 Act as the **sole orchestrator** for the user's request. Choose and decompose
 tasks, maintain ownership of the main branch, merges, and shared locks, and
 delegate granular implementation, proof/solving, debugging, research, and review
-tasks to headless `agy`, `claude`, and `codex` workers via
-[orchestrate.py](./scripts/orchestrate.py).
+tasks to headless worker CLIs via [orchestrate.py](./scripts/orchestrate.py).
 
 ## Quick Workflow
 

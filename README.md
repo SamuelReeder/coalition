@@ -2,11 +2,12 @@
 
 **Unify the AI CLI subscriptions you already pay for into one orchestrated engineering team.**
 
-Coalition lets you prompt **any one** of your local coding-agent CLIs — **Claude Code (`claude`)**, **Codex CLI (`codex`)**, or **Antigravity (`agy`)** — as the orchestrator, and delegate parallel sub-tasks to the others in isolated git worktrees with pinned models, verified diffs, session resume, and a shared inter-agent message board.
+Coalition lets you prompt **any one** of your local coding-agent CLIs as the orchestrator, and delegate parallel sub-tasks across all of your other AI CLI subscriptions in isolated git worktrees with pinned models, verified diffs, session resume, and a shared inter-agent message board.
 
+- **Built-in support (zero config):** **Claude Code (`claude`)**, **Codex CLI (`codex`)**, **Antigravity (`agy`)**, **Gemini CLI (`gemini`)**, **OpenCode (`opencode`)**, and **Copilot CLI (`copilot`)**.
+- **Pluggable to any CLI:** Register *any* other coding-agent CLI (Aider, Goose, Cursor, Qwen Code, internal tools, etc.) in ~10 lines of JSON via `~/.config/coalition/harnesses.json` or `.coalition/harnesses.json` (see [examples/harnesses.example.json](./examples/harnesses.example.json)).
 - **Zero API keys, zero extra billing:** Uses the official local CLIs you already installed and authenticated.
 - **Zero dependencies, zero MCP/daemon setup:** Pure Python 3.10+ stdlib (`orchestrate.py`) + a portable cross-harness `SKILL.md`.
-- **Works with any 2+ CLIs (or even 1 CLI with multiple models):** Use `claude` + `codex`, `claude` + `agy`, `codex` + `agy`, or all three.
 - **Cross-platform:** Linux, macOS, WSL, and native Windows.
 
 ```text
