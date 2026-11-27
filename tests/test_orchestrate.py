@@ -452,6 +452,105 @@ sys.exit(1)
         self._orch("cleanup", sp1_json["job_id"], "--delete-branch", "--force", "--state-dir", str(self.state_dir))
         self._orch("cleanup", sp_fb["job_id"], "--delete-branch", "--force", "--state-dir", str(self.state_dir))
 
+    def test_retry_on_limit_watchdog_merge_and_tables(self) -> None:
+        # Stateful mock CLI: fails with 429 on call #1, succeeds on probe (#2) and retry (#3)
+        counter_file = self.td / "flaky_count.txt"
+        counter_file.write_text("0", encoding="utf-8")
+        mock_flaky = _make_mock_cli(
+            self.td,
+            "mock-flaky",
+            f"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+cf = Path({str(counter_file)!r})
+n = int(cf.read_text(encoding="utf-8").strip()) + 1
+cf.write_text(str(n), encoding="utf-8")
+prompt = sys.stdin.read()
+if n == 1:
+    sys.stderr.write("HTTP 429 rate limit exceeded, try again in 5 hours\\n")
+    sys.exit(1)
+if "Reply with OK" in prompt:
+    print(json.dumps({{"session_id": "probe-ok", "result": "OK", "is_error": False}}))
+    sys.exit(0)
+Path("recovered.txt").write_text(prompt, encoding="utf-8")
+if Path(".git").exists():
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "commit", "-m", "recovered work"], check=True, stdout=subprocess.DEVNULL)
+print(json.dumps({{"session_id": "flaky-sess-1", "result": "Recovered OK", "is_error": False}}))
+""",
+        )
+        cfg_path = self.td / "flaky_harnesses.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "harnesses": {
+                        "flaky": {
+                            "exe": str(mock_flaky),
+                            "prompt_via": "stdin",
+                            "invoke": ["run"],
+                            "resume": ["run", "--resume", "{session_id}"],
+                            "output_format": "json",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Worker --retry-on-limit recovers after probe and commits
+        sp = json.loads(
+            self._orch(
+                "spawn",
+                "--harness", "flaky",
+                "--harnesses-file", str(cfg_path),
+                "--retry-on-limit",
+                "--retry-interval", "1",
+                "--max-retry-wait", "15",
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--wait",
+                "--prompt", "Do resilient task",
+            ).stdout
+        )
+        self.assertEqual(sp["status"], "completed")
+        jid = sp["job_id"]
+
+        # 2. --table views on status and quota
+        st_tbl = self._orch("status", "--table", "--state-dir", str(self.state_dir)).stdout
+        self.assertIn("JOB_ID", st_tbl)
+        self.assertIn(jid, st_tbl)
+        q_tbl = self._orch("quota", "--table", "--harnesses-file", str(cfg_path), "--state-dir", str(self.state_dir)).stdout
+        self.assertIn("HARNESS", q_tbl)
+        self.assertIn("flaky", q_tbl)
+
+        # 3. Safe merge --strategy cherry-pick --cleanup
+        mg = json.loads(
+            self._orch(
+                "merge", jid, "--strategy", "cherry-pick", "--cleanup", "--state-dir", str(self.state_dir)
+            ).stdout
+        )
+        self.assertTrue(mg["merged"])
+        self.assertTrue(mg["cleaned"])
+        self.assertEqual(mg["commits_merged"], 1)
+        self.assertTrue((self.repo / "recovered.txt").is_file())
+
+        # 4. Orchestrator watchdog (run-orchestrator) recovers across a simulated rate limit
+        counter_file.write_text("0", encoding="utf-8")
+        ro = json.loads(
+            self._orch(
+                "run-orchestrator",
+                "--harness", "flaky",
+                "--harnesses-file", str(cfg_path),
+                "--retry-interval", "1",
+                "--max-retry-wait", "15",
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--prompt", "Orchestrate overnight",
+            ).stdout
+        )
+        self.assertEqual(ro["status"], "completed")
+        self.assertEqual(ro["attempts"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

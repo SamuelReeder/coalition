@@ -123,6 +123,27 @@ def uninstall_from(dest: Path) -> str:
     return f"not present: {dest}"
 
 
+def install_cli_shim(home: Path, orchestrate_target: Path, windows: bool) -> str:
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if windows:
+        shim = bin_dir / "coalition.cmd"
+        shim.write_text(f'@echo off\r\npython "{orchestrate_target}" %*\r\n', encoding="utf-8")
+        return f"installed CLI shim {shim}"
+    shim = bin_dir / "coalition"
+    shim.write_text(f'#!/usr/bin/env bash\nexec python3 "{orchestrate_target}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    return f"installed CLI shim {shim}"
+
+
+def uninstall_cli_shim(home: Path, windows: bool) -> str:
+    shim = home / ".local" / "bin" / ("coalition.cmd" if windows else "coalition")
+    if shim.exists() or shim.is_symlink():
+        shim.unlink()
+        return f"removed CLI shim {shim}"
+    return f"not present: {shim}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Install or sync the coalition skill across installed AI CLI harnesses."
@@ -159,9 +180,14 @@ def main() -> int:
         help="Run 'orchestrate.py discover' after installing to verify available CLIs",
     )
     parser.add_argument(
+        "--no-bin",
+        action="store_true",
+        help="Do not install the 'coalition' CLI shim into ~/.local/bin",
+    )
+    parser.add_argument(
         "--uninstall",
         action="store_true",
-        help="Remove installed coalition skill symlinks/copies",
+        help="Remove installed coalition skill symlinks/copies and CLI shim",
     )
     args = parser.parse_args()
 
@@ -186,15 +212,22 @@ def main() -> int:
     if args.uninstall:
         for h in selected:
             print(uninstall_from(targets[h]))
+        if not args.no_bin:
+            print(uninstall_cli_shim(home, windows=IS_WINDOWS))
         if args.win_user_dir:
-            win_targets = load_skill_targets(Path(args.win_user_dir), harnesses_file=args.harnesses_file)
+            win_home = Path(args.win_user_dir)
+            win_targets = load_skill_targets(win_home, harnesses_file=args.harnesses_file)
             for h in selected:
                 if h in win_targets:
                     print(uninstall_from(win_targets[h]))
+            if not args.no_bin:
+                print(uninstall_cli_shim(win_home, windows=True))
         return 0
 
     for h in selected:
         print(install_to(targets[h], use_symlink=use_symlink))
+    if not args.no_bin:
+        print(install_cli_shim(home, ORCHESTRATE_PY, windows=IS_WINDOWS))
 
     if args.win_user_dir:
         win_home = Path(args.win_user_dir)
@@ -204,6 +237,9 @@ def main() -> int:
         for h in selected:
             if h in win_targets:
                 print(install_to(win_targets[h], use_symlink=False))
+        if not args.no_bin and selected:
+            win_orch = win_targets[selected[0]] / "scripts" / "orchestrate.py"
+            print(install_cli_shim(win_home, win_orch, windows=True))
 
     if args.verify:
         cmd = [sys.executable, str(ORCHESTRATE_PY), "discover"]

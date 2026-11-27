@@ -92,6 +92,7 @@ Key flags:
 - `--no-worktree`: Runs directly in `--cwd` (note: still has write permissions unless `--read-only` is set).
 - `--max-wakes N`: Allow up to `N` peer-initiated board wakeups (default `0` = passive board only; opt-in per collaborative lane, e.g. `--max-wakes 2`).
 - `--fallback harness[:model[:effort]]`: Opt-in failover target (repeatable) if the primary harness hits a rate/usage limit or is in cooldown — hands off in the **same worktree** preserving partial edits.
+- `--retry-on-limit`: If rate-limited and no healthy fallback is available, wait and probe periodically (`--retry-interval 600`, `--max-retry-wait 21600` = 6h) and auto-resume once the limit clears.
 - `--ignore-cooldown`: Bypass active cooldown/soft-limit checks when spawning.
 - `--base <ref>`: Branch the worktree from a specific commit/branch (default `HEAD`).
 - `--env KEY=VAL`: Repeatable per-lane environment variables.
@@ -165,15 +166,15 @@ python3 scripts/orchestrate.py kill <job_id>
     --prompt "Fix the failing edge-case test in tests/foo and re-run."
   ```
 - **Ready to integrate?** Review `git diff <base_commit>..<head_commit>` in the
-  worker's worktree/branch, cherry-pick or merge into your integration branch,
-  and run your integration verification gate.
-- **Clean up** after commits are safely integrated:
+  worker's worktree/branch, then integrate safely with `merge` (verifies clean
+  repo, merges/cherry-picks/squashes, and optionally cleans up):
   ```bash
-  python3 scripts/orchestrate.py cleanup <job_id> --delete-branch
+  python3 scripts/orchestrate.py merge <job_id> --strategy cherry-pick --cleanup
   python3 scripts/orchestrate.py prune
   ```
-  (`cleanup` refuses to remove running jobs, dirty worktrees, or unmerged
-  branches unless `--force` is passed.)
+  *(Or run `cleanup <job_id> --delete-branch` manually after merging; `cleanup`
+  refuses to remove running jobs, dirty worktrees, or unmerged branches unless
+  `--force` is passed.)*
 
 ## Orchestrator Discipline
 

@@ -1107,6 +1107,74 @@ def _parse_spec(raw_spec: str) -> tuple[str, str | None, str | None]:
     return h, m, e
 
 
+def _probe_harness_available(
+    harness: str,
+    exe: str,
+    model: str | None,
+    effort: str | None,
+    adapter: dict[str, Any] | None,
+    timeout_s: int = 45,
+) -> bool:
+    """Run a tiny 1-word probe to test whether a rate-limited harness has recovered."""
+    probe_prompt = "Reply with OK."
+    with tempfile.TemporaryDirectory(prefix="coalition-probe-") as td:
+        td_path = Path(td)
+        argv, stdin_text = build_harness_command(
+            harness=harness,
+            exe=exe,
+            prompt=probe_prompt,
+            cwd=td_path,
+            turn_dir=td_path,
+            model=model,
+            effort=effort,
+            timeout_s=timeout_s,
+            session_id=None,
+            extra_args=[],
+            skip_git_check=True,
+            adapter=adapter,
+        )
+        try:
+            res = subprocess.run(
+                argv,
+                input=stdin_text,
+                cwd=str(td_path),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except Exception:
+            return False
+        parsed = parse_harness_output(harness, res.stdout or "", td_path, adapter=adapter)
+        rl, _, _ = detect_rate_limit(
+            res.stdout or "",
+            res.stderr or "",
+            exit_code=res.returncode,
+            is_error=bool(parsed.get("is_error")),
+        )
+        return res.returncode == 0 and not parsed.get("is_error") and not rl
+
+
+def _clear_harness_cooldown(state_dir: Path, harness: str) -> None:
+    with file_lock(_quota_lock_path(state_dir)):
+        q = _load_quota_unlocked(state_dir)
+        if harness in q["harnesses"]:
+            q["harnesses"][harness]["cooldown_until"] = None
+            q["harnesses"][harness]["last_rate_limit_reason"] = None
+            atomic_write_json(_quota_path(state_dir), q)
+
+
+def _format_table(headers: list[str], rows: list[list[str]]) -> str:
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    lines = [fmt.format(*headers), fmt.format(*["-" * w for w in widths])]
+    for r in rows:
+        lines.append(fmt.format(*r))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Shared Inter-Agent Message Board (locked JSONL + per-actor cursors)
 # ---------------------------------------------------------------------------
@@ -1580,9 +1648,89 @@ def cmd_supervise(args: argparse.Namespace) -> int:
                 )
                 return 0
 
-        # Coalesced end-of-turn wakeup if wake messages arrived while running
+        # Opt-in 5h-window wait-and-probe retry on rate_limited
+        should_retry_wait = (
+            final_status == "rate_limited"
+            and bool(latest_job.get("retry_on_limit"))
+            and not latest_job.get("worktree_cleaned")
+            and Path(latest_job["cwd"]).is_dir()
+        )
+        if should_retry_wait:
+            retry_interval = max(1, int(latest_job.get("retry_interval_s", 600)))
+            max_wait = max(retry_interval, int(latest_job.get("max_retry_wait_s", 21600)))
+            latest_job["status"] = "waiting_for_limit"
+            latest_job["retry_deadline"] = utc_now()
+            latest_job["updated_at"] = utc_now()
+            atomic_write_json(job_path, latest_job)
+
+    if should_retry_wait:
+        retry_deadline = time.monotonic() + max_wait
+        probe_attempt = 0
+        recovered = False
+        killed = False
+        while time.monotonic() < retry_deadline:
+            # Sleep in 1s slices so `kill` is responsive
+            sleep_for = min(retry_interval, max(1, int(retry_deadline - time.monotonic())))
+            sleep_end = time.monotonic() + sleep_for
+            while time.monotonic() < sleep_end:
+                time.sleep(min(1.0, max(0.1, sleep_end - time.monotonic())))
+                try:
+                    if read_json(job_path).get("status") == "killed":
+                        killed = True
+                        break
+                except Exception:
+                    pass
+            if killed:
+                return 0
+            probe_attempt += 1
+            if _probe_harness_available(harness, exe, model, effort, job.get("adapter")):
+                recovered = True
+                break
+            with file_lock(_job_lock_path(state_dir, job_id)):
+                jtmp = read_json(job_path)
+                if jtmp.get("status") == "killed":
+                    return 0
+                jtmp["retry_probes"] = probe_attempt
+                jtmp["updated_at"] = utc_now()
+                atomic_write_json(job_path, jtmp)
+
+        with file_lock(_job_lock_path(state_dir, job_id)):
+            jfin = read_json(job_path)
+            if jfin.get("status") == "killed":
+                return 0
+            if recovered:
+                _clear_harness_cooldown(state_dir, harness)
+                orig_prompt = (job_dir / "turns" / "turn-001" / "prompt.txt").read_text(encoding="utf-8")
+                retry_prompt = (
+                    f"[Auto-Retry After Usage Limit Cleared (probe #{probe_attempt})] "
+                    f"Inspect any partial progress already in this worktree and complete the task:\n\n"
+                    f"{orig_prompt}"
+                )
+                jfin["retry_probes"] = probe_attempt
+                _dispatch_turn_locked(
+                    state_dir,
+                    jfin,
+                    prompt=retry_prompt,
+                    resume_session_id=jfin.get("session_id"),
+                    model=jfin.get("model"),
+                    effort=jfin.get("effort"),
+                    timeout_s=int(jfin.get("timeout_s", 1800)),
+                    extra_args=[],
+                )
+            else:
+                jfin["status"] = "rate_limited"
+                jfin["retry_exhausted"] = True
+                jfin["retry_probes"] = probe_attempt
+                jfin["updated_at"] = utc_now()
+                atomic_write_json(job_path, jfin)
+        return 0
+
+    # Re-acquire lock only for coalesced end-of-turn peer wakes on completed jobs
+    with file_lock(_job_lock_path(state_dir, job_id)):
+        latest_job = read_json(job_path)
         if (
             final_status == "completed"
+            and latest_job.get("status") == "completed"
             and latest_job.get("session_id")
             and not latest_job.get("worktree_cleaned")
             and Path(latest_job["cwd"]).is_dir()
@@ -1822,12 +1970,12 @@ def _wait_for_jobs(
             if not jpath.is_file():
                 continue
             j = read_json(jpath)
-            if j.get("status") in ("starting", "running"):
+            if j.get("status") in ("starting", "running", "waiting_for_limit"):
                 sup_pid = j.get("supervisor_pid")
                 if sup_pid and not pid_alive(sup_pid):
                     with file_lock(_job_lock_path(state_dir, jid)):
                         j = read_json(jpath)
-                        if j.get("status") in ("starting", "running") and not pid_alive(j.get("supervisor_pid")):
+                        if j.get("status") in ("starting", "running", "waiting_for_limit") and not pid_alive(j.get("supervisor_pid")):
                             j["status"] = "failed"
                             j["error"] = "supervisor process exited unexpectedly"
                             j["updated_at"] = utc_now()
@@ -1947,6 +2095,9 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "harnesses_file": harnesses_file,
         "fallbacks": remaining_fallbacks,
         "failovers": ([rerouted_from] if rerouted_from else []),
+        "retry_on_limit": bool(args.retry_on_limit),
+        "retry_interval_s": int(args.retry_interval),
+        "max_retry_wait_s": int(args.max_retry_wait),
         "model": chosen_model,
         "effort": chosen_effort,
         "timeout_s": args.timeout,
@@ -1988,7 +2139,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         )
 
     if args.wait:
-        done, timed_out = _wait_for_jobs(state_dir, [job_id], wait_any=False, timeout_s=args.timeout + 30)
+        wait_cap = args.timeout + (args.max_retry_wait if args.retry_on_limit else 0) + 30
+        done, timed_out = _wait_for_jobs(state_dir, [job_id], wait_any=False, timeout_s=wait_cap)
         out = done[0] if done else job_record
         print(json.dumps(out, indent=2))
         if timed_out:
@@ -2097,7 +2249,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                         j["error"] = "supervisor process no longer alive"
                         j["updated_at"] = utc_now()
                         atomic_write_json(jpath, j)
-        if args.active and j.get("status") not in ("starting", "running"):
+        if args.active and j.get("status") not in ("starting", "running", "waiting_for_limit"):
             continue
         gv = j.get("git_verification") or {}
         rows.append(
@@ -2130,6 +2282,32 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "reasons": ev["unavailable_reasons"],
                 "cooldown_remaining_s": ev["cooldown_remaining_s"],
             }
+    if getattr(args, "table", False):
+        if not rows:
+            print(f"No jobs in {state_dir}")
+        else:
+            t_rows = [
+                [
+                    r["job_id"],
+                    r["harness"],
+                    str(r["model"] or "-"),
+                    r["status"],
+                    str(r["turn"]),
+                    str(r["commits_ahead"] if r["commits_ahead"] is not None else "-"),
+                    str(r["dirty_files"] if r["dirty_files"] is not None else "-"),
+                    f"{r['elapsed_s']}s" if r["elapsed_s"] is not None else "-",
+                ]
+                for r in rows
+            ]
+            print(_format_table(["JOB_ID", "HARNESS", "MODEL", "STATUS", "TURN", "AHEAD", "DIRTY", "ELAPSED"], t_rows))
+        if unread_orch:
+            print(f"\nUnread board messages for orchestrator: {len(unread_orch)}")
+        if quota_alerts:
+            print("\nQuota alerts:")
+            for h, info in quota_alerts.items():
+                print(f"  - {h}: {', '.join(info['reasons'])}")
+        return 0
+
     print(
         json.dumps(
             {
@@ -2151,12 +2329,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
 
     if args.clear:
         h = args.clear.strip().lower()
-        with file_lock(_quota_lock_path(state_dir)):
-            q = _load_quota_unlocked(state_dir)
-            if h in q["harnesses"]:
-                q["harnesses"][h]["cooldown_until"] = None
-                q["harnesses"][h]["last_rate_limit_reason"] = None
-                atomic_write_json(_quota_path(state_dir), q)
+        _clear_harness_cooldown(state_dir, h)
 
     if args.set_cooldown:
         h = args.set_cooldown[0].strip().lower()
@@ -2175,8 +2348,271 @@ def cmd_quota(args: argparse.Namespace) -> int:
         ev = evaluate_harness_quota(state_dir, h, adapter=reg.get(h))
         ev["installed"] = bool(resolve_harness_exe(h, adapter=reg.get(h)))
         report[h] = ev
+
+    if getattr(args, "table", False):
+        t_rows = [
+            [
+                h,
+                "yes" if ev["installed"] else "no",
+                "yes" if ev["available_now"] else "NO",
+                str(ev["active_jobs"]),
+                f"{ev['cooldown_remaining_s']}s" if ev["cooldown_remaining_s"] else "-",
+                str(ev["turns_1h"]),
+                str(ev["tokens_1h"]),
+                f"${ev['total_cost_usd']:.4f}" if ev["total_cost_usd"] else "-",
+            ]
+            for h, ev in report.items()
+        ]
+        print(_format_table(["HARNESS", "INSTALLED", "AVAIL", "ACTIVE", "COOLDOWN", "1H_TURNS", "1H_TOKENS", "COST"], t_rows))
+        return 0
+
     print(json.dumps({"state_dir": str(state_dir), "harnesses": report}, indent=2))
     return 0
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    """Safely integrate a completed worker's branch into the main repository."""
+    state_dir = _resolve_existing_state_dir(args)
+    job_path = state_dir / "jobs" / args.job_id / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job not found: {args.job_id}")
+    job = read_json(job_path)
+
+    if job.get("status") in ("starting", "running", "waiting_for_limit") and pid_alive(job.get("supervisor_pid")):
+        raise SystemExit(f"Job {args.job_id} is still active (status={job.get('status')}). Wait for it first.")
+    if not job.get("is_worktree") or not job.get("branch") or not job.get("repo_root"):
+        raise SystemExit(f"Job {args.job_id} does not have an isolated worktree branch to merge.")
+
+    repo_root = Path(job["repo_root"])
+    wt_path = Path(job["cwd"])
+    branch = job["branch"]
+    base_commit = job.get("base_commit")
+
+    # Verify main repo working tree is clean
+    main_dirty = [l for l in git_run(["status", "--porcelain"], cwd=repo_root).stdout.splitlines() if l.strip()]
+    if main_dirty:
+        raise SystemExit(
+            f"Main repo {repo_root} has {len(main_dirty)} uncommitted change(s). Commit or stash before merging."
+        )
+
+    # Verify worker worktree is clean and has commits ahead
+    if wt_path.is_dir():
+        wt_info = git_verify_state(wt_path, base_commit)
+        if not args.allow_dirty and wt_info.get("dirty_file_count", 0) > 0:
+            raise SystemExit(
+                f"Worker worktree {wt_path} has {wt_info['dirty_file_count']} uncommitted file(s). "
+                "Commit them in the worker or pass --allow-dirty."
+            )
+    ahead_res = git_run(["rev-list", "--count", f"{base_commit}..{branch}"], cwd=repo_root)
+    commits_ahead = int(ahead_res.stdout.strip()) if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit() else 0
+    if commits_ahead == 0:
+        raise SystemExit(f"Branch {branch} has 0 commits ahead of {base_commit}; nothing to merge.")
+
+    strategy = args.strategy
+    if strategy == "merge":
+        msg = args.message or f"Merge {branch} ({args.job_id})"
+        mres = git_run(["merge", "--no-ff", "-m", msg, branch], cwd=repo_root)
+    elif strategy == "squash":
+        mres = git_run(["merge", "--squash", branch], cwd=repo_root)
+        if mres.returncode == 0 and args.message:
+            mres = git_run(["commit", "-m", args.message], cwd=repo_root)
+    elif strategy == "cherry-pick":
+        mres = git_run(["cherry-pick", f"{base_commit}..{branch}"], cwd=repo_root)
+    else:
+        raise SystemExit(f"Unknown strategy: {strategy}")
+
+    if mres.returncode != 0:
+        raise SystemExit(
+            f"git {strategy} failed (resolve conflicts or abort in {repo_root}):\n"
+            f"{mres.stderr.strip() or mres.stdout.strip()}"
+        )
+
+    new_head = git_head_sha(repo_root)
+    cleaned = False
+    if args.cleanup:
+        if wt_path.exists():
+            git_run(["worktree", "remove", *(["--force"] if args.allow_dirty else []), str(wt_path)], cwd=repo_root)
+        bflag = "-D" if strategy in ("squash", "cherry-pick") else "-d"
+        git_run(["branch", bflag, branch], cwd=repo_root)
+        with file_lock(_job_lock_path(state_dir, args.job_id)):
+            jcur = read_json(job_path)
+            jcur["worktree_cleaned"] = True
+            jcur["merged_head"] = new_head
+            jcur["updated_at"] = utc_now()
+            atomic_write_json(job_path, jcur)
+        cleaned = True
+
+    print(
+        json.dumps(
+            {
+                "job_id": args.job_id,
+                "merged": True,
+                "strategy": strategy,
+                "branch": branch,
+                "commits_merged": commits_ahead,
+                "head_commit": new_head,
+                "cleaned": cleaned,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_run_orchestrator(args: argparse.Namespace) -> int:
+    """Foreground watchdog that runs an orchestrator session and auto-retries across 5h usage limits."""
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    repo_root = git_repo_root(cwd)
+    state_dir = (
+        Path(args.state_dir).expanduser().resolve()
+        if args.state_dir
+        else default_state_dir(repo_root or cwd)
+    )
+    registry = load_harness_registry(repo_root=repo_root, harnesses_file=getattr(args, "harnesses_file", None))
+    harness = args.harness.strip().lower()
+    adapter = registry.get(harness)
+    if not adapter:
+        raise SystemExit(f"Unknown harness '{harness}'.")
+    exe = resolve_harness_exe(harness, adapter=adapter)
+    if not exe:
+        raise SystemExit(f"Harness '{harness}' executable not found.")
+
+    prompt = _resolve_prompt(args)
+    model = args.model
+    effort = args.effort
+    fallbacks = list(args.fallback or [])
+    session_id: str | None = None
+    attempt = 0
+    retry_interval = max(1, int(args.retry_interval))
+    max_wait = max(retry_interval, int(args.max_retry_wait))
+    deadline = time.monotonic() + max_wait
+
+    with tempfile.TemporaryDirectory(prefix="coalition-orch-") as td:
+        td_path = Path(td)
+        while True:
+            attempt += 1
+            turn_dir = td_path / f"attempt-{attempt:03d}"
+            turn_dir.mkdir(parents=True, exist_ok=True)
+            turn_prompt = (
+                prompt
+                if attempt == 1
+                else (
+                    "[Orchestrator Watchdog Resume] Your previous turn paused on a usage/rate limit "
+                    "which has now cleared (or failed over). Check `coalition status` and `coalition inbox` "
+                    "and continue orchestrating the task to completion:\n\n"
+                    + prompt
+                )
+            )
+            argv, stdin_text = build_harness_command(
+                harness=harness,
+                exe=exe,
+                prompt=turn_prompt,
+                cwd=cwd,
+                turn_dir=turn_dir,
+                model=model,
+                effort=effort,
+                timeout_s=args.timeout,
+                session_id=session_id,
+                extra_args=args.extra_arg or [],
+                skip_git_check=not bool(repo_root),
+                adapter=adapter,
+            )
+            res = subprocess.run(
+                argv,
+                input=stdin_text,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+            )
+            parsed = parse_harness_output(harness, res.stdout or "", turn_dir, adapter=adapter)
+            if parsed.get("session_id"):
+                session_id = parsed["session_id"]
+            is_rl, rl_reason, rl_cd = detect_rate_limit(
+                res.stdout or "",
+                res.stderr or "",
+                exit_code=res.returncode,
+                is_error=bool(parsed.get("is_error")),
+                default_cooldown_s=int(adapter.get("cooldown_default_s", 900)),
+            )
+            record_quota_turn(
+                state_dir,
+                harness=harness,
+                model=parsed.get("model_reported") or model,
+                usage=parsed.get("usage"),
+                rate_limited=is_rl,
+                rate_limit_reason=rl_reason,
+                cooldown_s=rl_cd,
+            )
+            if res.returncode == 0 and not parsed.get("is_error"):
+                print(
+                    json.dumps(
+                        {
+                            "status": "completed",
+                            "harness": harness,
+                            "model": parsed.get("model_reported") or model,
+                            "attempts": attempt,
+                            "session_id": session_id,
+                            "final_message": parsed.get("final_text", ""),
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+
+            if not is_rl:
+                print(
+                    json.dumps(
+                        {
+                            "status": "failed",
+                            "harness": harness,
+                            "exit_code": res.returncode,
+                            "attempts": attempt,
+                            "session_id": session_id,
+                            "stderr_tail": (res.stderr or "")[-600:],
+                            "final_message": parsed.get("final_text", ""),
+                        },
+                        indent=2,
+                    )
+                )
+                return res.returncode or 1
+
+            # Rate-limited: try opt-in fallback first, otherwise wait & probe until limit clears
+            switched = False
+            while fallbacks:
+                fb_h, fb_m, fb_e = _parse_spec(fallbacks.pop(0))
+                fb_ad = registry.get(fb_h)
+                fb_ex = resolve_harness_exe(fb_h, adapter=fb_ad) if fb_ad else None
+                if fb_ad and fb_ex and evaluate_harness_quota(state_dir, fb_h, adapter=fb_ad)["available_now"]:
+                    harness, exe, adapter, model, effort = fb_h, fb_ex, fb_ad, fb_m, fb_e
+                    session_id = None
+                    switched = True
+                    break
+            if switched:
+                continue
+
+            recovered = False
+            while time.monotonic() < deadline:
+                sleep_for = min(retry_interval, max(1, int(deadline - time.monotonic())))
+                time.sleep(sleep_for)
+                if _probe_harness_available(harness, exe, model, effort, adapter):
+                    _clear_harness_cooldown(state_dir, harness)
+                    recovered = True
+                    break
+            if not recovered:
+                print(
+                    json.dumps(
+                        {
+                            "status": "rate_limited",
+                            "retry_exhausted": True,
+                            "harness": harness,
+                            "attempts": attempt,
+                            "reason": rl_reason,
+                        },
+                        indent=2,
+                    )
+                )
+                return 1
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
@@ -2191,7 +2627,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         active = []
         for jid in all_ids:
             j = read_json(state_dir / "jobs" / jid / "job.json")
-            if j.get("status") in ("starting", "running"):
+            if j.get("status") in ("starting", "running", "waiting_for_limit"):
                 active.append(jid)
         if not active:
             unread_orch = board_unread_for(state_dir, "orchestrator", include_all=True)
@@ -2544,6 +2980,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Dispatch even if harness is in cooldown or at soft limit",
     )
+    sp.add_argument(
+        "--retry-on-limit",
+        action="store_true",
+        help="If rate-limited (and no healthy fallback), wait & probe periodically until the limit clears (e.g. 5h window)",
+    )
+    sp.add_argument(
+        "--retry-interval",
+        type=int,
+        default=600,
+        help="Seconds between reset probes when --retry-on-limit is set (default: 600)",
+    )
+    sp.add_argument(
+        "--max-retry-wait",
+        type=int,
+        default=21600,
+        help="Max seconds to wait for a usage limit to clear (default: 21600 = 6h)",
+    )
     sp.add_argument("--terse", action="store_true", help="Append compact terse + minimal-diff contract")
     sp.add_argument("--env", action="append", help="Extra env var KEY=VALUE (repeatable)")
     sp.add_argument("--extra-arg", action="append", help="Extra raw CLI arg passed to harness (repeatable)")
@@ -2569,7 +3022,8 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     sp = sub.add_parser("status", help="Show status of one or all jobs")
     sp.add_argument("job_id", nargs="?", default=None)
-    sp.add_argument("--active", action="store_true", help="Only show starting/running jobs")
+    sp.add_argument("--active", action="store_true", help="Only show starting/running/waiting jobs")
+    sp.add_argument("--table", action="store_true", help="Render human-friendly terminal table instead of JSON")
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--state-dir", default=None)
     sp.add_argument("--harnesses-file", default=None)
@@ -2579,10 +3033,39 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("quota", help="Show per-harness usage ledger, cooldowns, and availability")
     sp.add_argument("--clear", default=None, help="Clear active cooldown for a harness")
     sp.add_argument("--set-cooldown", nargs=2, metavar=("HARNESS", "SECONDS"), help="Manually set cooldown seconds")
+    sp.add_argument("--table", action="store_true", help="Render human-friendly terminal table instead of JSON")
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--state-dir", default=None)
     sp.add_argument("--harnesses-file", default=None)
     sp.set_defaults(func=cmd_quota)
+
+    # merge
+    sp = sub.add_parser("merge", help="Safely merge/squash/cherry-pick a completed worker's branch into main repo")
+    sp.add_argument("job_id")
+    sp.add_argument("--strategy", choices=["merge", "squash", "cherry-pick"], default="merge")
+    sp.add_argument("--message", default=None, help="Commit message (for merge or squash)")
+    sp.add_argument("--cleanup", action="store_true", help="Also remove worktree and delete branch after clean merge")
+    sp.add_argument("--allow-dirty", action="store_true", help="Allow merging even if worker worktree has untracked/dirty files")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_merge)
+
+    # run-orchestrator
+    sp = sub.add_parser("run-orchestrator", help="Foreground orchestrator watchdog with 5h rate-limit retry & failover")
+    sp.add_argument("--harness", required=True, help="Orchestrator harness name")
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--effort", default=None)
+    sp.add_argument("--prompt", default=None, help="Orchestrator prompt string, or '-' for stdin")
+    sp.add_argument("--prompt-file", default=None, help="Path to orchestrator prompt file")
+    sp.add_argument("--fallback", action="append", help="Opt-in failover harness[:model[:effort]] (repeatable)")
+    sp.add_argument("--timeout", type=int, default=3600, help="Per-turn timeout in seconds (default: 3600)")
+    sp.add_argument("--retry-interval", type=int, default=600, help="Seconds between reset probes (default: 600)")
+    sp.add_argument("--max-retry-wait", type=int, default=21600, help="Max seconds to wait across limits (default: 21600 = 6h)")
+    sp.add_argument("--extra-arg", action="append")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.add_argument("--harnesses-file", default=None)
+    sp.set_defaults(func=cmd_run_orchestrator)
 
     # wait
     sp = sub.add_parser("wait", help="Wait for job(s) to finish (exits 124 on timeout)")

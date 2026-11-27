@@ -87,31 +87,48 @@ Open **any** installed harness (`claude`, `codex`, or `agy`) inside a project re
 
 ## CLI Quick Reference
 
+*(After running `install.py`, you can use `coalition` directly if `~/.local/bin` is on your `PATH`, or `python3 skill/scripts/orchestrate.py`.)*
+
 ```bash
 # Discover installed CLIs & verify pinned models
-python3 skill/scripts/orchestrate.py discover
-python3 skill/scripts/orchestrate.py preflight claude:<model>:high agy:<model>
+coalition discover
+coalition preflight claude:<model>:high agy:<model>
 
-# Spawn parallel workers
-python3 skill/scripts/orchestrate.py spawn --harness agy --model <model> --name lane-a --terse --prompt "..."
-python3 skill/scripts/orchestrate.py spawn --harness claude --model <model> --effort high --name lane-b --terse --prompt "..."
-python3 skill/scripts/orchestrate.py spawn --harness codex --model <model> --read-only --name audit --prompt "..."
+# Spawn parallel workers (with optional failover & 5h limit retry)
+coalition spawn --harness agy --model <model> --name lane-a --terse --retry-on-limit --prompt "..."
+coalition spawn --harness claude --model <model> --effort high --fallback codex:<model> --name lane-b --terse --prompt "..."
+coalition spawn --harness codex --model <model> --read-only --name audit --prompt "..."
 
-# Monitor, wait reactively, inspect & resume
-python3 skill/scripts/orchestrate.py status --active
-python3 skill/scripts/orchestrate.py wait --any --timeout 300
-python3 skill/scripts/orchestrate.py collect <job_id>
-python3 skill/scripts/orchestrate.py resume <job_id> --prompt "Address the edge case in ..."
+# Monitor (JSON for agents, --table for humans)
+coalition status --table
+coalition quota --table
+coalition wait --any --timeout 300
+coalition collect <job_id>
+coalition resume <job_id> --prompt "Address the edge case in ..."
 
 # Shared inter-agent board
-python3 skill/scripts/orchestrate.py post --to all --kind note --body "Interface contract finalized."
-python3 skill/scripts/orchestrate.py inbox --ack
-python3 skill/scripts/orchestrate.py board --tail 20
+coalition post --to all --kind note --body "Interface contract finalized."
+coalition inbox --ack
+coalition board --tail 20
 
-# Clean up after merging
-python3 skill/scripts/orchestrate.py cleanup <job_id> --delete-branch
-python3 skill/scripts/orchestrate.py prune
+# Safely merge a verified worker branch and clean up
+coalition merge <job_id> --strategy cherry-pick --cleanup
+coalition prune
+
+# Overnight / 5-hour-limit orchestrator watchdog (auto-probes & resumes on limit)
+coalition run-orchestrator --harness claude --model <model> \
+  --fallback codex:<model> --retry-interval 600 --max-retry-wait 21600 \
+  --prompt-file orchestrator-plan.md
 ```
+
+---
+
+## Starter Prompts (Copy & Paste)
+
+- **Parallel feature build:** *"Use the `coalition` skill. Break this feature into independent modules with disjoint file scopes, preflight my installed CLIs, fan out implementation across `claude` and `codex`, verify tests with `collect`, and integrate with `coalition merge --cleanup`."*
+- **Bug hunt / audit:** *"Use the `coalition` skill. Spawn `--read-only` investigators across `agy`, `claude`, and `codex` to diagnose `<bug>` from different angles, have them post hypotheses to the shared board, then spawn a single fix worker once we converge."*
+- **Math / proofs / granular problem solving:** *"Use the `coalition` skill. Pick the highest-leverage open sub-problems, delegate independent lemmas to parallel workers with `--retry-on-limit`, have them post proved helper signatures to the board, and merge verified proofs one by one."*
+- **Overnight 5-hour-limit run:** Launch with `coalition run-orchestrator --harness claude --model <model> --retry-interval 600 --max-retry-wait 21600 --prompt-file plan.md` so both the orchestrator and its workers automatically pause, probe, and resume when 5-hour windows reset.
 
 ---
 
