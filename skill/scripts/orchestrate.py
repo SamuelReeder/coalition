@@ -2459,6 +2459,31 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Launch the local Mission Control web dashboard (127.0.0.1)."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ui_server
+
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    repo_root = git_repo_root(cwd)
+    state_dir = (
+        Path(args.state_dir).expanduser().resolve()
+        if args.state_dir
+        else default_state_dir(repo_root or cwd)
+    )
+    ui_server.serve(
+        state_dir=state_dir,
+        repo_root=repo_root,
+        harnesses_file=getattr(args, "harnesses_file", None),
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
+    return 0
+
+
 def cmd_run_orchestrator(args: argparse.Namespace) -> int:
     """Foreground watchdog that runs an orchestrator session and auto-retries across 5h usage limits."""
     cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
@@ -3146,6 +3171,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--state-dir", default=None)
     sp.set_defaults(func=cmd_board)
+
+    # ui
+    sp = sub.add_parser("ui", help="Launch local Mission Control web dashboard (127.0.0.1:7842)")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    sp.add_argument("--port", type=int, default=7842, help="Bind port (default: 7842)")
+    sp.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.add_argument("--harnesses-file", default=None)
+    sp.set_defaults(func=cmd_ui)
 
     # internal supervisor
     sp = sub.add_parser("_supervise", help=argparse.SUPPRESS)

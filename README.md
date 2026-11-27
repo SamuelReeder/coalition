@@ -99,7 +99,8 @@ coalition spawn --harness agy --model <model> --name lane-a --terse --retry-on-l
 coalition spawn --harness claude --model <model> --effort high --fallback codex:<model> --name lane-b --terse --prompt "..."
 coalition spawn --harness codex --model <model> --read-only --name audit --prompt "..."
 
-# Monitor (JSON for agents, --table for humans)
+# Monitor (JSON for agents, --table for terminal, or live web dashboard)
+coalition ui                          # opens Mission Control at http://127.0.0.1:7842
 coalition status --table
 coalition quota --table
 coalition wait --any --timeout 300

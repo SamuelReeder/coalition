@@ -551,6 +551,71 @@ print(json.dumps({{"session_id": "flaky-sess-1", "result": "Recovered OK", "is_e
         self.assertEqual(ro["status"], "completed")
         self.assertEqual(ro["attempts"], 2)
 
+    def test_ui_server_endpoints(self) -> None:
+        import http.server
+        import threading
+        import urllib.request
+
+        scripts_dir = str(REPO_ROOT / "skill" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import ui_server
+
+        # Spawn one job so overview & detail have live data
+        sp = json.loads(
+            self._orch(
+                "spawn", "--harness", "claude", "--model", "mock-opus", "--name", "ui-worker",
+                "--cwd", str(self.repo), "--state-dir", str(self.state_dir), "--wait", "--prompt", "UI test",
+            ).stdout
+        )
+        jid = sp["job_id"]
+        self._orch("quota", "--set-cooldown", "claude", "120", "--state-dir", str(self.state_dir))
+
+        handler = ui_server.make_handler(self.state_dir, self.repo, None)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            # GET /
+            html = urllib.request.urlopen(base + "/").read().decode("utf-8")
+            self.assertIn("Coalition Mission Control", html)
+
+            # GET /api/overview
+            ov = json.loads(urllib.request.urlopen(base + "/api/overview").read().decode("utf-8"))
+            self.assertEqual(len(ov["jobs"]), 1)
+            self.assertEqual(ov["jobs"][0]["job_id"], jid)
+
+            # GET /api/jobs/<jid>
+            det = json.loads(urllib.request.urlopen(f"{base}/api/jobs/{jid}").read().decode("utf-8"))
+            self.assertEqual(det["job"]["job_id"], jid)
+            self.assertIn("Done turn 1", det["final_message"])
+
+            # POST /api/board/post
+            req = urllib.request.Request(
+                base + "/api/board/post",
+                data=json.dumps({"to": "all", "kind": "note", "body": "Hello from UI"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            post_res = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+            self.assertTrue(post_res["ok"])
+
+            # POST /api/quota/claude/clear
+            req2 = urllib.request.Request(base + "/api/quota/claude/clear", data=b"{}", method="POST")
+            clr_res = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
+            self.assertTrue(clr_res["ok"])
+
+            ov2 = json.loads(urllib.request.urlopen(base + "/api/overview").read().decode("utf-8"))
+            self.assertEqual(len(ov2["board"]), 1)
+            claude_q = [q for q in ov2["quota"] if q["harness"] == "claude"][0]
+            self.assertEqual(claude_q["cooldown_remaining_s"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            self._orch("cleanup", jid, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
