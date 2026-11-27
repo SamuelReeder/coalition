@@ -1,0 +1,245 @@
+"""Cross-platform offline unit and integration tests for coalition orchestrate.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ORCH = REPO_ROOT / "skill" / "scripts" / "orchestrate.py"
+IS_WINDOWS = platform.system() == "Windows"
+
+
+def _make_mock_cli(directory: Path, name: str, body: str) -> Path:
+    """Create an executable mock CLI script that works on both POSIX and Windows."""
+    py_file = directory / f"{name}.py"
+    py_file.write_text(body, encoding="utf-8")
+    if IS_WINDOWS:
+        cmd_file = directory / f"{name}.cmd"
+        cmd_file.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+        return cmd_file
+    py_file.chmod(0o755)
+    return py_file
+
+
+MOCK_CLAUDE_SRC = """#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+prompt = sys.stdin.read()
+if "SLEEP_SHORT" in prompt:
+    time.sleep(2.5)
+idx = len(list(Path(".").glob("turn*.txt"))) + 1
+Path(f"turn{idx}.txt").write_text(
+    f"job={os.environ.get('COALITION_JOB_ID')}\\n"
+    f"state={os.environ.get('COALITION_STATE_DIR')}\\n"
+    f"{prompt}",
+    encoding="utf-8",
+)
+if Path(".git").exists():
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "commit", "-m", f"turn {idx}"], check=True, stdout=subprocess.DEVNULL)
+
+# Log noise + pretty-printed multiline JSON to exercise raw_decode fallback
+print("[startup] mock claude ready")
+print(json.dumps({
+    "session_id": "sess-mock-1001",
+    "result": f"Done turn {idx}",
+    "is_error": False,
+    "modelUsage": {"mock-opus": {"inputTokens": 10}},
+}, indent=2))
+"""
+
+
+class CoalitionOrchestratorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="coalition-test-")
+        self.td = Path(self._tmp.name)
+        self.repo = self.td / "repo"
+        self.repo.mkdir()
+        self.state_dir = self.td / "state"
+
+        self.mock_claude = _make_mock_cli(self.td, "mock-claude", MOCK_CLAUDE_SRC)
+        self.env = os.environ.copy()
+        self.env["COALITION_CLAUDE_BIN"] = str(self.mock_claude)
+
+        self._run(["git", "init", "-b", "main"], cwd=self.repo)
+        self._run(["git", "config", "user.email", "test@example.com"], cwd=self.repo)
+        self._run(["git", "config", "user.name", "Test User"], cwd=self.repo)
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        self._run(["git", "add", "."], cwd=self.repo)
+        self._run(["git", "commit", "-m", "initial"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(
+        self, cmd: list[str], cwd: Path | None = None, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(cmd, env=self.env, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+        if check and res.returncode != 0:
+            self.fail(f"Command failed ({res.returncode}): {cmd}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        return res
+
+    def _orch(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return self._run([sys.executable, str(ORCH), *args], cwd=cwd, check=check)
+
+    def test_preflight_parallel_and_mismatch(self) -> None:
+        ok = json.loads(self._orch("preflight", "claude:mock-opus:medium", "claude:mock-opus:high").stdout)
+        self.assertTrue(ok["all_ok"])
+        self.assertEqual(len(ok["preflight"]), 2)
+
+        bad = self._orch("preflight", "claude:other-model:medium", check=False)
+        self.assertEqual(bad.returncode, 1)
+        bad_json = json.loads(bad.stdout)
+        self.assertFalse(bad_json["all_ok"])
+        self.assertTrue(bad_json["preflight"][0]["model_mismatch"])
+
+    def test_wait_edge_cases(self) -> None:
+        # Missing job_id must fail fast
+        missing = self._orch("wait", "does-not-exist", "--state-dir", str(self.state_dir), check=False)
+        self.assertNotEqual(missing.returncode, 0)
+
+        # Idle state returns active=0 instead of dumping history
+        idle = json.loads(self._orch("wait", "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(idle["active"], 0)
+        self.assertEqual(idle["jobs"], [])
+
+    def test_spawn_resume_worktree_state_and_cleanup(self) -> None:
+        sp = json.loads(
+            self._orch(
+                "spawn",
+                "--harness", "claude",
+                "--model", "mock-opus",
+                "--name", "lane-a",
+                "--terse",
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--prompt", "Task turn 1",
+            ).stdout
+        )
+        jid = sp["job_id"]
+        self.assertTrue(sp["branch"].startswith("coalition/"))
+        wt_path = Path(sp["cwd"])
+        self.assertTrue(wt_path.is_dir())
+
+        # Canonical state_dir resolution inside linked worktree matches main repo
+        st_main = json.loads(self._orch("status", "--cwd", str(self.repo)).stdout)["state_dir"]
+        st_wt = json.loads(self._orch("status", "--cwd", str(wt_path)).stdout)["state_dir"]
+        self.assertEqual(st_main, st_wt)
+
+        wt = json.loads(self._orch("wait", jid, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(wt["jobs"][0]["status"], "completed")
+
+        col = json.loads(self._orch("collect", jid, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(col["job"]["session_id"], "sess-mock-1001")
+        self.assertEqual(col["git_verification"]["commits_ahead"], 1)
+        self.assertNotIn("git_verification", col["job"])
+        self.assertNotIn("git_verification", col["turn_result"])
+
+        # Resume in same worktree
+        res = json.loads(
+            self._orch(
+                "resume", jid, "--wait", "--state-dir", str(self.state_dir), "--prompt", "Task turn 2"
+            ).stdout
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["current_turn"], 2)
+
+        col2 = json.loads(self._orch("collect", jid, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(col2["git_verification"]["commits_ahead"], 2)
+        self.assertIn("Done turn 2", col2["final_message"])
+
+        # Cleanup + prune
+        cl = json.loads(
+            self._orch("cleanup", jid, "--delete-branch", "--force", "--state-dir", str(self.state_dir)).stdout
+        )
+        self.assertTrue(cl["worktree_removed"])
+        self.assertTrue(cl["branch_deleted"])
+        pr = json.loads(self._orch("prune", "--state-dir", str(self.state_dir)).stdout)
+        self.assertIn(jid, pr["pruned"])
+
+    def test_board_peer_wake_coalesce_and_guards(self) -> None:
+        sp_a = json.loads(
+            self._orch(
+                "spawn", "--harness", "claude", "--model", "mock-opus", "--name", "worker-a",
+                "--cwd", str(self.repo), "--state-dir", str(self.state_dir), "--prompt", "Work A",
+            ).stdout
+        )
+        sp_b = json.loads(
+            self._orch(
+                "spawn", "--harness", "claude", "--model", "mock-opus", "--name", "worker-b",
+                "--max-wakes", "1", "--cwd", str(self.repo), "--state-dir", str(self.state_dir),
+                "--prompt", "Work B SLEEP_SHORT",
+            ).stdout
+        )
+        jid_a, jid_b = sp_a["job_id"], sp_b["job_id"]
+
+        # wait --timeout exits 124 while worker B is running
+        wt_to = self._orch("wait", jid_b, "--timeout", "1", "--state-dir", str(self.state_dir), check=False)
+        self.assertEqual(wt_to.returncode, 124)
+        self.assertTrue(json.loads(wt_to.stdout)["timed_out"])
+
+        # Post with --wake from A to B (either coalesces at turn end or wakes immediately)
+        p1 = json.loads(
+            self._orch(
+                "post", "--from", jid_a, "--to", jid_b, "--kind", "handoff", "--wake",
+                "--body", "Lemma ready", "--state-dir", str(self.state_dir),
+            ).stdout
+        )
+        self.assertTrue(p1["wake"]["woken"] or p1["wake"].get("deferred"))
+
+        deadline = time.monotonic() + 20
+        col_b: dict = {}
+        while time.monotonic() < deadline:
+            col_b = json.loads(self._orch("collect", jid_b, "--state-dir", str(self.state_dir)).stdout)
+            if col_b["job"]["current_turn"] >= 2 and col_b["job"]["status"] == "completed":
+                break
+            time.sleep(0.3)
+        self.assertEqual(col_b["job"]["current_turn"], 2)
+        self.assertEqual(col_b["job"]["wake_count"], 1)
+
+        # Second peer wake must be blocked by max_wakes=1
+        p2 = json.loads(
+            self._orch(
+                "post", "--from", jid_a, "--to", jid_b, "--wake",
+                "--body", "Second wake", "--state-dir", str(self.state_dir),
+            ).stdout
+        )
+        self.assertFalse(p2["wake"]["woken"])
+        self.assertIn("max_wakes_reached", p2["wake"]["reason"])
+
+        # Broadcast --wake must be rejected
+        bcast = self._orch(
+            "post", "--from", jid_a, "--to", "all", "--wake",
+            "--body", "No storms", "--state-dir", str(self.state_dir), check=False
+        )
+        self.assertNotEqual(bcast.returncode, 0)
+
+        # Orchestrator inbox + ack
+        self._orch(
+            "post", "--from", jid_a, "--to", "orchestrator", "--kind", "blocker",
+            "--body", "Need decision", "--state-dir", str(self.state_dir),
+        )
+        st1 = json.loads(self._orch("status", "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(st1["unread_board_messages"], 1)
+        ibx = json.loads(self._orch("inbox", "--ack", "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(ibx["count"], 1)
+        st2 = json.loads(self._orch("status", "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(st2["unread_board_messages"], 0)
+
+        # Cleanup
+        self._orch("wait", jid_a, "--state-dir", str(self.state_dir))
+        self._orch("cleanup", jid_a, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+        self._orch("cleanup", jid_b, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
+
+if __name__ == "__main__":
+    unittest.main()

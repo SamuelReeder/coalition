@@ -1,0 +1,1957 @@
+#!/usr/bin/env python3
+"""Cross-platform multi-harness worker orchestrator for agy, claude, and codex.
+
+Capabilities:
+- Auto-discovery of agy, claude, and codex executables (Linux/WSL & Windows)
+- Parallel preflight verification of pinned models and permissions
+- Automatic git worktree isolation per worker with SHA/diff mutation verification
+- Async parallel dispatch via detached supervisor with hard wall-clock timeouts
+  and process-tree termination
+- Session resume / multi-turn follow-ups on existing workers
+- Shared inter-agent message board (post, inbox, board) with opt-in, budgeted
+  peer wakeups (--wake) and coalesced end-of-turn delivery
+- Wait (--all or --any), status (--active), logs, collect, kill, cleanup, prune
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import ctypes
+import datetime as dt
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+IS_WINDOWS = platform.system() == "Windows"
+IS_LINUX = platform.system() == "Linux"
+
+if IS_WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
+MAX_BOARD_BODY_BYTES = 8192
+MAX_WAKE_HOPS = 3
+
+TERSE_CONTRACT = (
+    "\n\n---\n"
+    "Response & diff contract: Be terse — facts first, no filler or recap. "
+    "Follow minimal-diff discipline (reuse existing helpers, no speculative abstractions, "
+    "keep error handling and tests). Keep code, paths, SHAs, commands, and errors verbatim. "
+    "End with: base/head SHA (if git), files changed, exact test command + pass/fail counts, "
+    "and remaining unknowns."
+)
+
+# ---------------------------------------------------------------------------
+# Helpers: time, cross-platform file locking, atomic JSON I/O, process control
+# ---------------------------------------------------------------------------
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path, timeout_s: float = 15.0) -> Iterator[None]:
+    """Cross-platform exclusive file lock using flock (POSIX) or msvcrt (Windows)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    deadline = time.monotonic() + timeout_s
+    acquired = False
+    try:
+        while True:
+            try:
+                if IS_WINDOWS:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring lock {lock_path}")
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                if IS_WINDOWS:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{secrets.token_hex(3)}")
+    payload = json.dumps(data, indent=2, sort_keys=False) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    for attempt in range(8):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or attempt == 7:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, json.JSONDecodeError):
+            if attempt == 4:
+                raise
+            time.sleep(0.04 * (attempt + 1))
+    raise RuntimeError(f"Unreachable read_json failure: {path}")
+
+
+def slugify(text: str, max_len: int = 32) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip()).strip("-").lower()
+    return (s[:max_len] or "job").rstrip("-")
+
+
+def default_state_dir(repo_or_cwd: Path) -> Path:
+    env_override = os.environ.get("COALITION_STATE_DIR") or os.environ.get("MHO_STATE_DIR")
+    if env_override:
+        return Path(env_override).expanduser().resolve()
+    resolved = repo_or_cwd.resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
+    slug = slugify(resolved.name, 24)
+    if IS_WINDOWS:
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "coalition"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "coalition"
+    return base / f"{slug}-{digest}"
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    else:
+        # Try reaping if it happens to be a direct child (avoids zombies in --wait)
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        # On Linux, treat zombie ('Z') processes as dead
+        if IS_LINUX:
+            try:
+                stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    state = stat_txt[rparen + 2 : rparen + 3]
+                    if state == "Z":
+                        return False
+            except OSError:
+                return False
+        return True
+
+
+def kill_process_tree(pid: int) -> None:
+    if not pid or pid <= 0:
+        return
+    if IS_WINDOWS:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        pgid: int | None = None
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            return
+        except OSError:
+            pgid = None
+
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.5)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# CLI discovery
+# ---------------------------------------------------------------------------
+
+
+def _windows_candidates(harness: str) -> list[Path]:
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    roaming_app = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+    if harness == "agy":
+        return [
+            local_app / "Microsoft" / "WinGet" / "Links" / "agy.exe",
+            home / ".local" / "bin" / "agy.exe",
+            local_app / "Programs" / "Antigravity" / "agy.exe",
+        ]
+    if harness == "claude":
+        return [
+            home / ".local" / "bin" / "claude.exe",
+            local_app / "Programs" / "claude" / "claude.exe",
+            roaming_app / "npm" / "claude.cmd",
+        ]
+    if harness == "codex":
+        return [
+            local_app / "Programs" / "OpenAI" / "Codex" / "codex.exe",
+            home / ".local" / "bin" / "codex.exe",
+            roaming_app / "npm" / "codex.cmd",
+        ]
+    return []
+
+
+def _posix_candidates(harness: str) -> list[Path]:
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / harness,
+        Path("/usr/local/bin") / harness,
+        Path("/usr/bin") / harness,
+    ]
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for ver in sorted(nvm_dir.iterdir(), reverse=True):
+            candidates.append(ver / "bin" / harness)
+    return candidates
+
+
+def resolve_harness_exe(harness: str) -> str | None:
+    env_val = os.environ.get(f"COALITION_{harness.upper()}_BIN") or os.environ.get(f"MHO_{harness.upper()}_BIN")
+    if env_val:
+        p = Path(env_val).expanduser()
+        if p.exists():
+            return str(p)
+    found = shutil.which(harness)
+    if IS_WINDOWS:
+        # Prefer native .exe over .cmd shims (avoids cmd.exe 8KB limit & metachar issues)
+        if found and found.lower().endswith(".exe"):
+            return found
+        for c in _windows_candidates(harness):
+            if c.is_file() and c.suffix.lower() == ".exe":
+                return str(c)
+        if found:
+            return found
+        for c in _windows_candidates(harness):
+            if c.is_file():
+                return str(c)
+        return None
+    if found:
+        return found
+    for c in _posix_candidates(harness):
+        if c.is_file():
+            return str(c)
+    return None
+
+
+def probe_version(exe: str) -> str | None:
+    try:
+        res = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+        out = (res.stdout or res.stderr).strip().splitlines()
+        return out[0].strip() if out else None
+    except Exception as exc:
+        return f"error: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Git helpers (worktree-aware canonical repo root!)
+# ---------------------------------------------------------------------------
+
+
+def git_run(args: list[str], cwd: Path, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def git_repo_root(path: Path) -> Path | None:
+    """Return canonical main repository root, even when called inside a linked worktree."""
+    res = git_run(["rev-parse", "--git-common-dir"], cwd=path)
+    if res.returncode == 0 and res.stdout.strip():
+        common = Path(res.stdout.strip())
+        if not common.is_absolute():
+            common = (path / common).resolve()
+        else:
+            common = common.resolve()
+        if common.name == ".git":
+            return common.parent
+        # Bare repo fallback
+        return common
+    res2 = git_run(["rev-parse", "--show-toplevel"], cwd=path)
+    if res2.returncode == 0 and res2.stdout.strip():
+        return Path(res2.stdout.strip()).resolve()
+    return None
+
+
+def git_head_sha(path: Path) -> str | None:
+    res = git_run(["rev-parse", "HEAD"], cwd=path)
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def git_verify_state(cwd: Path, base_commit: str | None) -> dict[str, Any]:
+    if not git_repo_root(cwd):
+        return {"is_git": False}
+    head = git_head_sha(cwd)
+    status_res = git_run(["status", "--porcelain"], cwd=cwd)
+    dirty_lines = [line for line in status_res.stdout.splitlines() if line.strip()]
+    info: dict[str, Any] = {
+        "is_git": True,
+        "base_commit": base_commit,
+        "head_commit": head,
+        "dirty_file_count": len(dirty_lines),
+        "dirty_files": dirty_lines[:50],
+    }
+    if base_commit and head:
+        ahead_res = git_run(["rev-list", "--count", f"{base_commit}..{head}"], cwd=cwd)
+        if ahead_res.returncode == 0:
+            try:
+                info["commits_ahead"] = int(ahead_res.stdout.strip())
+            except ValueError:
+                info["commits_ahead"] = 0
+        diff_res = git_run(["diff", "--stat", base_commit], cwd=cwd)
+        info["diff_stat"] = diff_res.stdout.strip()
+        log_res = git_run(["log", "--oneline", f"{base_commit}..{head}"], cwd=cwd)
+        info["new_commits"] = [l for l in log_res.stdout.splitlines() if l.strip()]
+    return info
+
+
+def create_worktree(repo_root: Path, wt_path: Path, branch: str, base_ref: str) -> str:
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    res = git_run(["worktree", "add", "-b", branch, str(wt_path), base_ref], cwd=repo_root)
+    if res.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {res.stderr.strip() or res.stdout.strip()}")
+    sha = git_head_sha(wt_path)
+    if not sha:
+        raise RuntimeError("Could not determine HEAD SHA of newly created worktree")
+    return sha
+
+
+# ---------------------------------------------------------------------------
+# Harness command construction, argv redaction & output parsing
+# ---------------------------------------------------------------------------
+
+
+def build_harness_command(
+    *,
+    harness: str,
+    exe: str,
+    prompt: str,
+    cwd: Path,
+    turn_dir: Path,
+    model: str | None,
+    effort: str | None,
+    timeout_s: int,
+    session_id: str | None,
+    extra_args: list[str],
+    skip_git_check: bool = False,
+    read_only: bool = False,
+) -> tuple[list[str], str | None]:
+    """Return (argv, stdin_text) for the given harness and turn."""
+    if harness == "codex":
+        last_msg_path = turn_dir / "codex_last_message.txt"
+        perm_flags = ["-s", "read-only"] if read_only else ["--dangerously-bypass-approvals-and-sandbox"]
+        if session_id:
+            argv = [exe, "exec", "resume"]
+            if model:
+                argv += ["-m", model]
+            if effort:
+                argv += ["-c", f'model_reasoning_effort="{effort}"']
+            argv += [*perm_flags, "--json", "-o", str(last_msg_path)]
+            if skip_git_check:
+                argv.append("--skip-git-repo-check")
+            argv += extra_args
+            argv += [session_id, "-"]
+        else:
+            argv = [exe, "exec", "-C", str(cwd)]
+            if model:
+                argv += ["-m", model]
+            if effort:
+                argv += ["-c", f'model_reasoning_effort="{effort}"']
+            argv += [*perm_flags, "--json", "-o", str(last_msg_path)]
+            if skip_git_check:
+                argv.append("--skip-git-repo-check")
+            argv += extra_args
+            argv.append("-")
+        return argv, prompt
+
+    if harness == "claude":
+        argv = [exe, "-p"]
+        if session_id:
+            argv += ["--resume", session_id]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        if read_only:
+            argv += ["--permission-mode", "plan", "--output-format", "json"]
+        else:
+            argv += ["--dangerously-skip-permissions", "--output-format", "json"]
+        argv += extra_args
+        return argv, prompt
+
+    if harness == "agy":
+        effective_prompt = prompt
+        # Avoid Windows command-line limits (32KB CreateProcess / 8KB .cmd shim)
+        max_inline = 4000 if (IS_WINDOWS and exe.lower().endswith(".cmd")) else 20000
+        if IS_WINDOWS and len(prompt) > max_inline:
+            prompt_file = turn_dir / "prompt_input.md"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            effective_prompt = (
+                f"Read and execute the complete task instructions in {prompt_file}. "
+                "Do not skip any requirements."
+            )
+        argv = [exe, "-p", effective_prompt]
+        if session_id:
+            argv += ["--resume", session_id]
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
+        argv += [
+            "--mode",
+            "plan" if read_only else "auto",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{timeout_s}s",
+        ]
+        argv += extra_args
+        return argv, None
+
+    raise ValueError(f"Unsupported harness: {harness}")
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Redact inline -p prompt strings so result.json stays compact."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        out.append(tok)
+        if tok == "-p" and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+            out.append(f"<prompt: {len(argv[i + 1])} chars>")
+            i += 2
+            continue
+        i += 1
+    return out
+
+
+def _extract_last_json_object(text: str) -> dict[str, Any] | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    # Try single-line JSON from the end
+    for line in reversed(stripped.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    # Fallback: multi-line JSON object preceded by non-JSON log lines
+    decoder = json.JSONDecoder()
+    starts = [m.start() for m in re.finditer(r"(?:^|\n)\{", stripped)]
+    for pos in reversed(starts):
+        idx = pos + 1 if stripped[pos] == "\n" else pos
+        try:
+            obj, _ = decoder.raw_decode(stripped, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def check_model_mismatch(requested: str | None, reported: str | None) -> bool:
+    if not requested or not reported:
+        return False
+    req = requested.strip().lower()
+    # reported may be comma-separated (e.g. Claude modelUsage keys)
+    rep_tokens = [t.strip().lower() for t in reported.split(",") if t.strip()]
+    for tok in rep_tokens:
+        if req == tok or req in tok or tok in req:
+            return False
+    return True
+
+
+def parse_harness_output(harness: str, stdout_text: str, turn_dir: Path) -> dict[str, Any]:
+    """Extract session_id, model_reported, final_text, is_error, parse_ok."""
+    parsed: dict[str, Any] = {
+        "session_id": None,
+        "model_reported": None,
+        "final_text": "",
+        "is_error": False,
+        "parse_ok": False,
+    }
+
+    if harness == "codex":
+        last_msg_path = turn_dir / "codex_last_message.txt"
+        events: list[dict[str, Any]] = []
+        for line in stdout_text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+                if isinstance(ev, dict):
+                    events.append(ev)
+            except json.JSONDecodeError:
+                continue
+        if events:
+            parsed["parse_ok"] = True
+        last_agent_text = ""
+        for ev in events:
+            ev_type = ev.get("type", "")
+            if ev_type == "thread.started" and ev.get("thread_id"):
+                parsed["session_id"] = ev["thread_id"]
+            if not parsed["session_id"]:
+                for k in ("thread_id", "session_id", "conversation_id"):
+                    if ev.get(k):
+                        parsed["session_id"] = ev[k]
+                        break
+            if ev.get("model") and not parsed["model_reported"]:
+                parsed["model_reported"] = str(ev["model"])
+            if ev_type in ("error", "turn.failed"):
+                parsed["is_error"] = True
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    last_agent_text = txt
+        if last_msg_path.is_file():
+            file_txt = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+            if file_txt:
+                last_agent_text = file_txt
+        parsed["final_text"] = last_agent_text
+        return parsed
+
+    data = _extract_last_json_object(stdout_text)
+    if data is None:
+        parsed["final_text"] = stdout_text.strip()[-4000:]
+        return parsed
+
+    parsed["parse_ok"] = True
+    for key in ("session_id", "conversation_id", "conversationId", "sessionId", "id"):
+        if data.get(key):
+            parsed["session_id"] = str(data[key])
+            break
+
+    if harness == "claude":
+        parsed["final_text"] = str(data.get("result") or "")
+        parsed["is_error"] = bool(data.get("is_error", False))
+        model_usage = data.get("modelUsage")
+        if isinstance(model_usage, dict) and model_usage:
+            parsed["model_reported"] = ", ".join(model_usage.keys())
+        elif data.get("model"):
+            parsed["model_reported"] = str(data["model"])
+        if data.get("total_cost_usd") is not None:
+            parsed["cost_usd"] = data["total_cost_usd"]
+    else:
+        for key in ("result", "response", "text", "output", "message", "content"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                parsed["final_text"] = val
+                break
+        parsed["is_error"] = bool(data.get("is_error") or data.get("error"))
+        for key in ("model", "model_id", "modelId"):
+            if data.get(key):
+                parsed["model_reported"] = str(data[key])
+                break
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Shared Inter-Agent Message Board (locked JSONL + per-actor cursors)
+# ---------------------------------------------------------------------------
+
+
+def _board_path(state_dir: Path) -> Path:
+    return state_dir / "board.jsonl"
+
+
+def _board_lock_path(state_dir: Path) -> Path:
+    return state_dir / "board.lock"
+
+
+def _cursor_path(state_dir: Path, actor: str) -> Path:
+    return state_dir / "board_cursors" / f"{slugify(actor, 64)}.json"
+
+
+def _read_board_unlocked(state_dir: Path) -> list[dict[str, Any]]:
+    bp = _board_path(state_dir)
+    if not bp.is_file():
+        return []
+    msgs: list[dict[str, Any]] = []
+    for line in bp.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                msgs.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return msgs
+
+
+def _get_cursor(state_dir: Path, actor: str) -> int:
+    cp = _cursor_path(state_dir, actor)
+    if not cp.is_file():
+        return 0
+    try:
+        return int(read_json(cp).get("last_seq", 0))
+    except Exception:
+        return 0
+
+
+def _set_cursor(state_dir: Path, actor: str, seq: int) -> None:
+    atomic_write_json(_cursor_path(state_dir, actor), {"actor": actor, "last_seq": seq, "updated_at": utc_now()})
+
+
+def board_append(
+    state_dir: Path,
+    *,
+    sender: str,
+    recipient: str,
+    body: str,
+    kind: str = "note",
+    wake: bool = False,
+    hop: int = 0,
+) -> dict[str, Any]:
+    encoded = body.encode("utf-8")
+    if len(encoded) > MAX_BOARD_BODY_BYTES:
+        raise SystemExit(
+            f"Board message body exceeds {MAX_BOARD_BODY_BYTES} bytes ({len(encoded)} bytes). "
+            "Write large payloads to a file and post the file path instead."
+        )
+    with file_lock(_board_lock_path(state_dir)):
+        existing = _read_board_unlocked(state_dir)
+        next_seq = (existing[-1]["seq"] + 1) if existing else 1
+        entry = {
+            "seq": next_seq,
+            "ts": utc_now(),
+            "from": sender,
+            "to": recipient,
+            "kind": kind,
+            "body": body,
+            "wake": wake,
+            "hop": hop,
+        }
+        bp = _board_path(state_dir)
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        with bp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+    return entry
+
+
+def board_unread_for(state_dir: Path, actor: str, include_all: bool = True) -> list[dict[str, Any]]:
+    cursor = _get_cursor(state_dir, actor)
+    msgs = _read_board_unlocked(state_dir)
+    out: list[dict[str, Any]] = []
+    for m in msgs:
+        if int(m.get("seq", 0)) <= cursor:
+            continue
+        to = m.get("to")
+        if to == actor or (include_all and to == "all" and m.get("from") != actor):
+            out.append(m)
+    return out
+
+
+def _format_wake_prompt(messages: list[dict[str, Any]]) -> str:
+    lines = [
+        "You have new peer/orchestrator message(s) on the shared board. "
+        "Review and address them while strictly respecting your original writable file scope and constraints:"
+    ]
+    for m in messages:
+        lines.append(
+            f"\n[Board msg #{m['seq']} | from={m['from']} | kind={m.get('kind', 'note')} | hop={m.get('hop', 0)}]\n"
+            f"{m['body']}"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Supervisor (runs inside detached background process)
+# ---------------------------------------------------------------------------
+
+
+def _drain_stream(stream: Any, out_path: Path) -> None:
+    with out_path.open("wb") as fh:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            fh.write(chunk)
+            fh.flush()
+
+
+def _job_lock_path(state_dir: Path, job_id: str) -> Path:
+    return state_dir / "jobs" / job_id / "job.lock"
+
+
+def _dispatch_turn_locked(
+    state_dir: Path,
+    job: dict[str, Any],
+    *,
+    prompt: str,
+    resume_session_id: str | None,
+    model: str | None,
+    effort: str | None,
+    timeout_s: int,
+    extra_args: list[str],
+    is_wake: bool = False,
+    wake_hop: int = 0,
+) -> int:
+    """Prepare turn directory + turn_spec, update job.json under lock, and launch supervisor."""
+    job_id = job["job_id"]
+    job_dir = state_dir / "jobs" / job_id
+    next_turn = int(job.get("current_turn", 0)) + 1
+    turn_dir = job_dir / "turns" / f"turn-{next_turn:03d}"
+    turn_dir.mkdir(parents=True, exist_ok=True)
+    (turn_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+
+    turn_spec = {
+        "turn": next_turn,
+        "model": model or job.get("model"),
+        "effort": effort or job.get("effort"),
+        "timeout_s": timeout_s,
+        "resume_session_id": resume_session_id,
+        "extra_args": extra_args,
+        "is_wake": is_wake,
+        "wake_hop": wake_hop,
+    }
+    atomic_write_json(turn_dir / "turn_spec.json", turn_spec)
+
+    job["status"] = "starting"
+    job["supervisor_pid"] = None
+    job["worker_pid"] = None
+    job["current_turn"] = next_turn
+    job["current_hop"] = wake_hop
+    if is_wake:
+        job["wake_count"] = int(job.get("wake_count", 0)) + 1
+    job["updated_at"] = utc_now()
+    atomic_write_json(job_dir / "job.json", job)
+
+    # IMPORTANT: Do NOT write job.json again in the parent after launching supervisor!
+    return _launch_supervisor(state_dir, job_id, next_turn)
+
+
+def cmd_supervise(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    job_id = args.job_id
+    job_dir = state_dir / "jobs" / job_id
+    job_path = job_dir / "job.json"
+    turn_idx = args.turn
+    turn_dir = job_dir / "turns" / f"turn-{turn_idx:03d}"
+    turn_dir.mkdir(parents=True, exist_ok=True)
+
+    with file_lock(_job_lock_path(state_dir, job_id)):
+        job = read_json(job_path)
+        turn_spec = read_json(turn_dir / "turn_spec.json")
+        job["status"] = "running"
+        job["supervisor_pid"] = os.getpid()
+        job["current_turn"] = turn_idx
+        job["updated_at"] = utc_now()
+        atomic_write_json(job_path, job)
+
+    harness = job["harness"]
+    exe = job["exe"]
+    cwd = Path(job["cwd"])
+    model = turn_spec.get("model") or job.get("model")
+    effort = turn_spec.get("effort") or job.get("effort")
+    timeout_s = int(turn_spec.get("timeout_s", job.get("timeout_s", 1800)))
+    session_id = turn_spec.get("resume_session_id")
+    extra_args = turn_spec.get("extra_args", [])
+    skip_git_check = bool(job.get("skip_git_check", False))
+    read_only = bool(job.get("read_only", False))
+    prompt = (turn_dir / "prompt.txt").read_text(encoding="utf-8")
+
+    argv, stdin_text = build_harness_command(
+        harness=harness,
+        exe=exe,
+        prompt=prompt,
+        cwd=cwd,
+        turn_dir=turn_dir,
+        model=model,
+        effort=effort,
+        timeout_s=timeout_s,
+        session_id=session_id,
+        extra_args=extra_args,
+        skip_git_check=skip_git_check,
+        read_only=read_only,
+    )
+
+    env = os.environ.copy()
+    # Always inject worker self-identity and canonical state_dir
+    env["COALITION_STATE_DIR"] = str(state_dir)
+    env["COALITION_JOB_ID"] = job_id
+    env["COALITION_JOB_NAME"] = str(job.get("name") or job_id)
+    env["COALITION_HARNESS"] = harness
+    env["COALITION_ORCHESTRATE_PY"] = str(Path(__file__).resolve())
+    env["MHO_STATE_DIR"] = str(state_dir)
+    env["MHO_JOB_ID"] = job_id
+    env["MHO_ORCHESTRATE_PY"] = str(Path(__file__).resolve())
+    for k, v in (job.get("env") or {}).items():
+        env[str(k)] = str(v)
+
+    stdout_path = turn_dir / "stdout.log"
+    stderr_path = turn_dir / "stderr.log"
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if IS_WINDOWS:
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    started_at = utc_now()
+    t0 = time.monotonic()
+
+    timed_out = False
+    exit_code = -1
+
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)
+        with file_lock(_job_lock_path(state_dir, job_id)):
+            jcur = read_json(job_path)
+            jcur["worker_pid"] = proc.pid
+            jcur["updated_at"] = utc_now()
+            atomic_write_json(job_path, jcur)
+
+        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_path), daemon=True)
+        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_path), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        if stdin_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        try:
+            exit_code = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_process_tree(proc.pid)
+            try:
+                exit_code = proc.wait(timeout=10)
+            except Exception:
+                exit_code = -9
+
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+    except Exception as exc:
+        stderr_path.write_text(f"Supervisor launch error: {exc}\n", encoding="utf-8")
+        exit_code = -2
+
+    elapsed_s = round(time.monotonic() - t0, 2)
+    finished_at = utc_now()
+
+    stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
+    parsed = parse_harness_output(harness, stdout_text, turn_dir)
+
+    final_msg_path = turn_dir / "final_message.txt"
+    final_msg_path.write_text(parsed.get("final_text", ""), encoding="utf-8")
+
+    git_info = git_verify_state(cwd, job.get("base_commit"))
+    model_reported = parsed.get("model_reported")
+    model_mismatch = check_model_mismatch(model, model_reported)
+
+    # Atomically finalize job.json and check for coalesced end-of-turn peer wakes
+    with file_lock(_job_lock_path(state_dir, job_id)):
+        latest_job = read_json(job_path)
+        if latest_job.get("status") == "killed":
+            final_status = "killed"
+        elif timed_out:
+            final_status = "timed_out"
+        elif exit_code == 0 and not parsed.get("is_error"):
+            final_status = "completed"
+        else:
+            final_status = "failed"
+
+        turn_result = {
+            "turn": turn_idx,
+            "status": final_status,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "elapsed_s": elapsed_s,
+            "argv": redact_argv(argv),
+            "session_id": parsed.get("session_id") or session_id,
+            "model_requested": model,
+            "model_reported": model_reported,
+            "model_mismatch": model_mismatch,
+            "parse_ok": parsed.get("parse_ok", False),
+            "is_error": parsed.get("is_error", False),
+            "stdout_log": str(stdout_path),
+            "stderr_log": str(stderr_path),
+            "final_message_file": str(final_msg_path),
+            "final_message_preview": (parsed.get("final_text") or "")[:600],
+            "stderr_tail": stderr_text[-600:] if stderr_text else "",
+            "git_verification": git_info,
+        }
+        if "cost_usd" in parsed:
+            turn_result["cost_usd"] = parsed["cost_usd"]
+
+        atomic_write_json(turn_dir / "result.json", turn_result)
+
+        latest_job["status"] = final_status
+        latest_job["exit_code"] = exit_code
+        latest_job["updated_at"] = finished_at
+        latest_job["finished_at"] = finished_at
+        latest_job["elapsed_s"] = elapsed_s
+        if turn_result["session_id"]:
+            latest_job["session_id"] = turn_result["session_id"]
+        if model_reported:
+            latest_job["model_reported"] = model_reported
+        latest_job["model_mismatch"] = model_mismatch
+        latest_job["git_verification"] = git_info
+        latest_job["last_turn_result"] = str(turn_dir / "result.json")
+        turns_list = latest_job.get("turns", [])
+        turns_list.append(
+            {
+                "turn": turn_idx,
+                "status": final_status,
+                "exit_code": exit_code,
+                "elapsed_s": elapsed_s,
+                "result_file": str(turn_dir / "result.json"),
+            }
+        )
+        latest_job["turns"] = turns_list
+        atomic_write_json(job_path, latest_job)
+
+        # Coalesced end-of-turn wakeup if wake messages arrived while running
+        if (
+            final_status == "completed"
+            and latest_job.get("session_id")
+            and not latest_job.get("worktree_cleaned")
+            and Path(latest_job["cwd"]).is_dir()
+        ):
+            unread = board_unread_for(state_dir, job_id, include_all=False)
+            wake_msgs = [m for m in unread if m.get("wake")]
+            if wake_msgs:
+                max_wakes = int(latest_job.get("max_wakes", 0))
+                wake_count = int(latest_job.get("wake_count", 0))
+                from_orch = any(m.get("from") == "orchestrator" for m in wake_msgs)
+                next_hop = max(int(m.get("hop", 0)) for m in wake_msgs)
+                if (from_orch or wake_count < max_wakes) and next_hop <= MAX_WAKE_HOPS:
+                    _set_cursor(state_dir, job_id, max(int(m["seq"]) for m in wake_msgs))
+                    wake_prompt = _format_wake_prompt(wake_msgs)
+                    _dispatch_turn_locked(
+                        state_dir,
+                        latest_job,
+                        prompt=wake_prompt,
+                        resume_session_id=latest_job["session_id"],
+                        model=latest_job.get("model"),
+                        effort=latest_job.get("effort"),
+                        timeout_s=int(latest_job.get("timeout_s", 1800)),
+                        extra_args=[],
+                        is_wake=not from_orch,
+                        wake_hop=next_hop,
+                    )
+    return 0
+
+
+def _launch_supervisor(state_dir: Path, job_id: str, turn_idx: int) -> int:
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_supervise",
+        "--state-dir",
+        str(state_dir),
+        "--job-id",
+        job_id,
+        "--turn",
+        str(turn_idx),
+    ]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    return proc.pid
+
+
+# ---------------------------------------------------------------------------
+# Public subcommands
+# ---------------------------------------------------------------------------
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    result: dict[str, Any] = {
+        "platform": platform.system(),
+        "python": platform.python_version(),
+        "harnesses": {},
+    }
+    for h in ("agy", "claude", "codex"):
+        exe = resolve_harness_exe(h)
+        entry: dict[str, Any] = {"available": bool(exe), "exe": exe}
+        if exe:
+            entry["version"] = probe_version(exe)
+            if h == "agy" and args.list_models:
+                try:
+                    mres = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=15)
+                    entry["models_output"] = (mres.stdout or mres.stderr).strip()
+                except Exception as exc:
+                    entry["models_error"] = str(exc)
+        result["harnesses"][h] = entry
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _preflight_one(idx: int, raw_spec: str, tmp_path: Path, timeout_s: int) -> dict[str, Any]:
+    probe_prompt = (
+        "Preflight check: respond with exactly the single word OK and nothing else. "
+        "Do not run any tools or edit any files."
+    )
+    parts = raw_spec.split(":")
+    harness = parts[0].strip().lower()
+    model = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    effort = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+    exe = resolve_harness_exe(harness)
+    if not exe:
+        return {"spec": raw_spec, "harness": harness, "ok": False, "error": f"{harness} executable not found"}
+    turn_dir = tmp_path / f"{idx:02d}-{slugify(raw_spec, 24)}"
+    turn_dir.mkdir(parents=True, exist_ok=True)
+    argv, stdin_text = build_harness_command(
+        harness=harness,
+        exe=exe,
+        prompt=probe_prompt,
+        cwd=tmp_path,
+        turn_dir=turn_dir,
+        model=model,
+        effort=effort,
+        timeout_s=timeout_s,
+        session_id=None,
+        extra_args=[],
+        skip_git_check=True,
+    )
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(
+            argv,
+            input=stdin_text,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        elapsed = round(time.monotonic() - t0, 2)
+        parsed = parse_harness_output(harness, res.stdout or "", turn_dir)
+        model_reported = parsed.get("model_reported")
+        mismatch = check_model_mismatch(model, model_reported)
+        ok = (
+            res.returncode == 0
+            and not parsed.get("is_error")
+            and bool(parsed.get("final_text"))
+            and not mismatch
+        )
+        return {
+            "spec": raw_spec,
+            "harness": harness,
+            "exe": exe,
+            "model_requested": model,
+            "effort": effort,
+            "ok": ok,
+            "exit_code": res.returncode,
+            "elapsed_s": elapsed,
+            "session_id": parsed.get("session_id"),
+            "model_reported": model_reported,
+            "model_mismatch": mismatch,
+            "response_preview": (parsed.get("final_text") or "")[:200],
+            "stderr_tail": (res.stderr or "")[-400:] if not ok else "",
+        }
+    except subprocess.TimeoutExpired:
+        return {"spec": raw_spec, "harness": harness, "ok": False, "error": f"timed out after {timeout_s}s"}
+    except Exception as exc:
+        return {"spec": raw_spec, "harness": harness, "ok": False, "error": str(exc)}
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    """Verify one or more harness:model[:effort] specs in parallel."""
+    specs = args.spec
+    with tempfile.TemporaryDirectory(prefix="coalition-preflight-") as tmpdir:
+        tmp_path = Path(tmpdir)
+        with ThreadPoolExecutor(max_workers=min(len(specs), 6)) as pool:
+            futs = [pool.submit(_preflight_one, i, s, tmp_path, args.timeout) for i, s in enumerate(specs)]
+            results = [f.result() for f in futs]
+    print(json.dumps({"preflight": results, "all_ok": all(r["ok"] for r in results)}, indent=2))
+    return 0 if all(r["ok"] for r in results) else 1
+
+
+def _resolve_prompt(args: argparse.Namespace) -> str:
+    if args.prompt_file:
+        return Path(args.prompt_file).read_text(encoding="utf-8")
+    if args.prompt == "-":
+        return sys.stdin.read()
+    if args.prompt:
+        return args.prompt
+    raise SystemExit("Either --prompt or --prompt-file is required.")
+
+
+def _parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for p in pairs or []:
+        if "=" not in p:
+            raise SystemExit(f"Invalid --env '{p}': expected KEY=VALUE")
+        k, v = p.split("=", 1)
+        out[k] = v
+    return out
+
+
+def _resolve_existing_state_dir(args: argparse.Namespace) -> Path:
+    if getattr(args, "state_dir", None):
+        return Path(args.state_dir).expanduser().resolve()
+    cwd = Path(args.cwd).expanduser().resolve() if getattr(args, "cwd", None) else Path.cwd().resolve()
+    repo_root = git_repo_root(cwd)
+    return default_state_dir(repo_root or cwd)
+
+
+def _list_job_ids(state_dir: Path) -> list[str]:
+    jobs_root = state_dir / "jobs"
+    if not jobs_root.is_dir():
+        return []
+    return sorted(p.name for p in jobs_root.iterdir() if (p / "job.json").is_file())
+
+
+def _wait_for_jobs(
+    state_dir: Path, job_ids: list[str], wait_any: bool, timeout_s: int | None
+) -> tuple[list[dict[str, Any]], bool]:
+    terminal = {"completed", "failed", "timed_out", "killed"}
+    deadline = time.monotonic() + timeout_s if timeout_s else None
+    while True:
+        statuses: dict[str, dict[str, Any]] = {}
+        done_list: list[dict[str, Any]] = []
+        for jid in job_ids:
+            jpath = state_dir / "jobs" / jid / "job.json"
+            if not jpath.is_file():
+                continue
+            j = read_json(jpath)
+            if j.get("status") in ("starting", "running"):
+                sup_pid = j.get("supervisor_pid")
+                if sup_pid and not pid_alive(sup_pid):
+                    with file_lock(_job_lock_path(state_dir, jid)):
+                        j = read_json(jpath)
+                        if j.get("status") in ("starting", "running") and not pid_alive(j.get("supervisor_pid")):
+                            j["status"] = "failed"
+                            j["error"] = "supervisor process exited unexpectedly"
+                            j["updated_at"] = utc_now()
+                            atomic_write_json(jpath, j)
+            statuses[jid] = j
+            if j.get("status") in terminal:
+                done_list.append(j)
+        if wait_any and done_list:
+            return done_list, False
+        if not wait_any and len(done_list) == len(job_ids):
+            return done_list, False
+        if deadline and time.monotonic() >= deadline:
+            return list(statuses.values()), True
+        time.sleep(0.5)
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    repo_or_cwd = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+    repo_root = git_repo_root(repo_or_cwd)
+    state_dir = (
+        Path(args.state_dir).expanduser().resolve()
+        if args.state_dir
+        else default_state_dir(repo_root or repo_or_cwd)
+    )
+
+    exe = resolve_harness_exe(args.harness)
+    if not exe:
+        raise SystemExit(f"Harness '{args.harness}' executable not found. Run 'discover' to check paths.")
+
+    prompt = _resolve_prompt(args)
+    if args.terse:
+        prompt = prompt.rstrip() + TERSE_CONTRACT
+
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    name_slug = slugify(args.name or args.harness, 24)
+    job_id = f"{name_slug}-{ts}-{secrets.token_hex(2)}"
+
+    use_worktree = bool(repo_root) and not args.no_worktree and not args.read_only
+    branch: str | None = None
+    work_cwd = repo_or_cwd
+    base_commit = git_head_sha(repo_root) if repo_root else None
+
+    if use_worktree and repo_root:
+        branch = args.branch or f"coalition/{job_id}"
+        wt_path = (
+            Path(args.worktree_path).expanduser().resolve()
+            if args.worktree_path
+            else (state_dir / "worktrees" / job_id)
+        )
+        base_commit = create_worktree(repo_root, wt_path, branch, args.base)
+        work_cwd = wt_path
+
+    job_dir = state_dir / "jobs" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    env_map = _parse_env_pairs(args.env)
+
+    job_record = {
+        "job_id": job_id,
+        "name": args.name or name_slug,
+        "harness": args.harness,
+        "exe": exe,
+        "model": args.model,
+        "effort": args.effort,
+        "timeout_s": args.timeout,
+        "read_only": bool(args.read_only),
+        "max_wakes": int(args.max_wakes),
+        "wake_count": 0,
+        "current_hop": 0,
+        "repo_root": str(repo_root) if repo_root else None,
+        "cwd": str(work_cwd),
+        "is_worktree": use_worktree,
+        "branch": branch,
+        "base_commit": base_commit,
+        "skip_git_check": not bool(repo_root),
+        "env": env_map,
+        "status": "starting",
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+        "current_turn": 0,
+        "session_id": None,
+        "model_reported": None,
+        "model_mismatch": False,
+        "supervisor_pid": None,
+        "worker_pid": None,
+        "state_dir": str(state_dir),
+        "job_dir": str(job_dir),
+        "turns": [],
+    }
+
+    with file_lock(_job_lock_path(state_dir, job_id)):
+        sup_pid = _dispatch_turn_locked(
+            state_dir,
+            job_record,
+            prompt=prompt,
+            resume_session_id=None,
+            model=args.model,
+            effort=args.effort,
+            timeout_s=args.timeout,
+            extra_args=args.extra_arg or [],
+        )
+
+    if args.wait:
+        done, timed_out = _wait_for_jobs(state_dir, [job_id], wait_any=False, timeout_s=args.timeout + 30)
+        out = done[0] if done else job_record
+        print(json.dumps(out, indent=2))
+        if timed_out:
+            return 124
+        return 0 if out.get("status") == "completed" else 1
+
+    print(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "status": "running",
+                "harness": args.harness,
+                "model": args.model,
+                "effort": args.effort,
+                "read_only": bool(args.read_only),
+                "max_wakes": int(args.max_wakes),
+                "cwd": str(work_cwd),
+                "branch": branch,
+                "base_commit": base_commit,
+                "supervisor_pid": sup_pid,
+                "state_dir": str(state_dir),
+                "job_dir": str(job_dir),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    job_dir = state_dir / "jobs" / args.job_id
+    job_path = job_dir / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job not found: {args.job_id} in {state_dir}")
+
+    prompt = _resolve_prompt(args)
+    if args.terse:
+        prompt = prompt.rstrip() + TERSE_CONTRACT
+
+    with file_lock(_job_lock_path(state_dir, args.job_id)):
+        job = read_json(job_path)
+        if not Path(job["cwd"]).is_dir():
+            raise SystemExit(f"Job {args.job_id} working directory no longer exists: {job['cwd']}")
+        if job.get("status") in ("starting", "running") and pid_alive(job.get("supervisor_pid")):
+            raise SystemExit(
+                f"Job {args.job_id} is still running (pid {job.get('supervisor_pid')}). Wait or kill first."
+            )
+        session_id = args.session_id or job.get("session_id")
+        if not session_id:
+            raise SystemExit(f"Job {args.job_id} has no recorded session_id to resume.")
+
+        timeout_s = args.timeout or int(job.get("timeout_s", 1800))
+        sup_pid = _dispatch_turn_locked(
+            state_dir,
+            job,
+            prompt=prompt,
+            resume_session_id=session_id,
+            model=args.model,
+            effort=args.effort,
+            timeout_s=timeout_s,
+            extra_args=args.extra_arg or [],
+        )
+        next_turn = job["current_turn"]
+
+    if args.wait:
+        done, timed_out = _wait_for_jobs(state_dir, [args.job_id], wait_any=False, timeout_s=timeout_s + 30)
+        out = done[0] if done else job
+        print(json.dumps(out, indent=2))
+        if timed_out:
+            return 124
+        return 0 if out.get("status") == "completed" else 1
+
+    print(
+        json.dumps(
+            {
+                "job_id": args.job_id,
+                "turn": next_turn,
+                "status": "running",
+                "session_id": session_id,
+                "cwd": job["cwd"],
+                "supervisor_pid": sup_pid,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    jids = [args.job_id] if args.job_id else _list_job_ids(state_dir)
+    rows: list[dict[str, Any]] = []
+    for jid in jids:
+        jpath = state_dir / "jobs" / jid / "job.json"
+        if not jpath.is_file():
+            continue
+        j = read_json(jpath)
+        if j.get("status") in ("starting", "running"):
+            sup_pid = j.get("supervisor_pid")
+            if sup_pid and not pid_alive(sup_pid):
+                with file_lock(_job_lock_path(state_dir, jid)):
+                    j = read_json(jpath)
+                    if j.get("status") in ("starting", "running") and not pid_alive(j.get("supervisor_pid")):
+                        j["status"] = "failed"
+                        j["error"] = "supervisor process no longer alive"
+                        j["updated_at"] = utc_now()
+                        atomic_write_json(jpath, j)
+        if args.active and j.get("status") not in ("starting", "running"):
+            continue
+        gv = j.get("git_verification") or {}
+        rows.append(
+            {
+                "job_id": j["job_id"],
+                "harness": j["harness"],
+                "model": j.get("model_reported") or j.get("model"),
+                "model_mismatch": bool(j.get("model_mismatch", False)),
+                "status": j["status"],
+                "turn": j.get("current_turn", 1),
+                "wake_count": j.get("wake_count", 0),
+                "max_wakes": j.get("max_wakes", 0),
+                "elapsed_s": j.get("elapsed_s"),
+                "session_id": j.get("session_id"),
+                "branch": j.get("branch"),
+                "commits_ahead": gv.get("commits_ahead"),
+                "dirty_files": gv.get("dirty_file_count"),
+                "cwd": j.get("cwd"),
+            }
+        )
+    unread_orch = board_unread_for(state_dir, "orchestrator", include_all=True)
+    print(
+        json.dumps(
+            {
+                "state_dir": str(state_dir),
+                "jobs": rows,
+                "unread_board_messages": len(unread_orch),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    if args.job_id:
+        missing = [jid for jid in args.job_id if not (state_dir / "jobs" / jid / "job.json").is_file()]
+        if missing:
+            raise SystemExit(f"Job(s) not found in {state_dir}: {', '.join(missing)}")
+        jids = args.job_id
+    else:
+        all_ids = _list_job_ids(state_dir)
+        active = []
+        for jid in all_ids:
+            j = read_json(state_dir / "jobs" / jid / "job.json")
+            if j.get("status") in ("starting", "running"):
+                active.append(jid)
+        if not active:
+            unread_orch = board_unread_for(state_dir, "orchestrator", include_all=True)
+            print(
+                json.dumps(
+                    {
+                        "jobs": [],
+                        "active": 0,
+                        "timed_out": False,
+                        "unread_board_messages": len(unread_orch),
+                        "message": "no active jobs",
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        jids = active
+
+    results, timed_out = _wait_for_jobs(state_dir, jids, wait_any=args.any, timeout_s=args.timeout)
+    unread_orch = board_unread_for(state_dir, "orchestrator", include_all=True)
+    print(
+        json.dumps(
+            {
+                "jobs": results,
+                "timed_out": timed_out,
+                "unread_board_messages": len(unread_orch),
+            },
+            indent=2,
+        )
+    )
+    return 124 if timed_out else 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    job_dir = state_dir / "jobs" / args.job_id
+    job_path = job_dir / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job not found: {args.job_id}")
+    job = read_json(job_path)
+    turn_idx = args.turn or int(job.get("current_turn", 1))
+    turn_dir = job_dir / "turns" / f"turn-{turn_idx:03d}"
+    result_path = turn_dir / "result.json"
+    final_msg_path = turn_dir / "final_message.txt"
+
+    cwd = Path(job["cwd"])
+    live_git = git_verify_state(cwd, job.get("base_commit")) if cwd.exists() else {"exists": False}
+
+    # Deduplicate verbose nested git_verification fields to save orchestrator context tokens
+    job_compact = {k: v for k, v in job.items() if k != "git_verification"}
+    turn_result = read_json(result_path) if result_path.is_file() else None
+    if isinstance(turn_result, dict):
+        turn_result = {k: v for k, v in turn_result.items() if k != "git_verification"}
+
+    payload: dict[str, Any] = {
+        "job": job_compact,
+        "turn_result": turn_result,
+        "final_message": final_msg_path.read_text(encoding="utf-8", errors="replace")
+        if final_msg_path.is_file()
+        else "",
+        "git_verification": live_git,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    job_dir = state_dir / "jobs" / args.job_id
+    job = read_json(job_dir / "job.json")
+    turn_idx = args.turn or int(job.get("current_turn", 1))
+    turn_dir = job_dir / "turns" / f"turn-{turn_idx:03d}"
+    target = turn_dir / (
+        "stderr.log" if args.stream == "stderr" else "final_message.txt" if args.stream == "final" else "stdout.log"
+    )
+    if not target.is_file():
+        raise SystemExit(f"Log file not found: {target}")
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    selected = lines if args.tail <= 0 else lines[-args.tail :]
+    for line in selected:
+        print(line)
+    return 0
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    job_path = state_dir / "jobs" / args.job_id / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job not found: {args.job_id}")
+    with file_lock(_job_lock_path(state_dir, args.job_id)):
+        job = read_json(job_path)
+        job["status"] = "killed"
+        job["updated_at"] = utc_now()
+        atomic_write_json(job_path, job)
+        worker_pid = job.get("worker_pid")
+        sup_pid = job.get("supervisor_pid")
+
+    # Kill worker first so supervisor can cleanly flush result.json before exiting
+    if worker_pid and pid_alive(worker_pid):
+        kill_process_tree(worker_pid)
+    if sup_pid:
+        deadline = time.monotonic() + 2.0
+        while pid_alive(sup_pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if pid_alive(sup_pid):
+            kill_process_tree(sup_pid)
+    print(json.dumps({"job_id": args.job_id, "status": "killed"}, indent=2))
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    job_path = state_dir / "jobs" / args.job_id / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job not found: {args.job_id}")
+    with file_lock(_job_lock_path(state_dir, args.job_id)):
+        job = read_json(job_path)
+        if not args.force and job.get("status") in ("starting", "running") and pid_alive(job.get("supervisor_pid")):
+            raise SystemExit(
+                f"Refusing to clean up running job {args.job_id} (pid {job.get('supervisor_pid')}). "
+                "Kill it first or pass --force."
+            )
+        if not job.get("is_worktree"):
+            print(json.dumps({"job_id": args.job_id, "cleaned": False, "reason": "job did not create a worktree"}))
+            return 0
+        wt_path = Path(job["cwd"])
+        repo_root = Path(job["repo_root"])
+        if wt_path.exists():
+            gv = git_verify_state(wt_path, job.get("base_commit"))
+            if not args.force and (gv.get("dirty_file_count", 0) > 0):
+                raise SystemExit(
+                    f"Refusing to remove dirty worktree {wt_path} ({gv['dirty_file_count']} dirty files). "
+                    "Pass --force to override."
+                )
+            res = git_run(["worktree", "remove", *(["--force"] if args.force else []), str(wt_path)], cwd=repo_root)
+            if res.returncode != 0:
+                raise SystemExit(f"git worktree remove failed: {res.stderr.strip()}")
+        branch_deleted = False
+        if args.delete_branch and job.get("branch"):
+            flag = "-D" if args.force else "-d"
+            bres = git_run(["branch", flag, job["branch"]], cwd=repo_root)
+            if bres.returncode != 0:
+                raise SystemExit(f"git branch {flag} {job['branch']} failed: {bres.stderr.strip()}")
+            branch_deleted = True
+        job["worktree_cleaned"] = True
+        job["updated_at"] = utc_now()
+        atomic_write_json(job_path, job)
+    print(
+        json.dumps(
+            {"job_id": args.job_id, "worktree_removed": True, "branch_deleted": branch_deleted},
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Remove old job metadata directories for finished jobs whose worktrees are already cleaned."""
+    state_dir = _resolve_existing_state_dir(args)
+    terminal = {"completed", "failed", "timed_out", "killed"}
+    pruned: list[str] = []
+    skipped: list[str] = []
+    for jid in _list_job_ids(state_dir):
+        jdir = state_dir / "jobs" / jid
+        j = read_json(jdir / "job.json")
+        if j.get("status") not in terminal:
+            skipped.append(jid)
+            continue
+        if j.get("is_worktree") and not j.get("worktree_cleaned") and Path(j["cwd"]).exists():
+            skipped.append(jid)
+            continue
+        shutil.rmtree(jdir)
+        pruned.append(jid)
+    print(json.dumps({"state_dir": str(state_dir), "pruned": pruned, "skipped": skipped}, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Board subcommands: post, inbox, board
+# ---------------------------------------------------------------------------
+
+
+def cmd_post(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    sender = args.from_actor or os.environ.get("COALITION_JOB_ID") or os.environ.get("MHO_JOB_ID") or "orchestrator"
+    recipient = args.to.strip()
+
+    if args.body_file:
+        body = Path(args.body_file).read_text(encoding="utf-8")
+    elif args.body == "-":
+        body = sys.stdin.read()
+    elif args.body is not None:
+        body = args.body
+    else:
+        raise SystemExit("Either --body or --body-file is required.")
+
+    if args.wake and recipient in ("all", "*"):
+        raise SystemExit("--wake is forbidden on broadcasts (--to all). Target a single job_id instead.")
+
+    # Compute hop count from sender's current_hop if sender is a worker job
+    hop = 0
+    if sender != "orchestrator":
+        sender_job_path = state_dir / "jobs" / sender / "job.json"
+        if sender_job_path.is_file():
+            hop = int(read_json(sender_job_path).get("current_hop", 0)) + 1
+
+    entry = board_append(
+        state_dir,
+        sender=sender,
+        recipient=recipient,
+        body=body,
+        kind=args.kind,
+        wake=bool(args.wake),
+        hop=hop,
+    )
+
+    wake_info: dict[str, Any] = {"requested": bool(args.wake), "woken": False}
+    if args.wake and recipient != "orchestrator":
+        target_path = state_dir / "jobs" / recipient / "job.json"
+        if not target_path.is_file():
+            wake_info["reason"] = f"target job not found: {recipient}"
+        else:
+            with file_lock(_job_lock_path(state_dir, recipient)):
+                tjob = read_json(target_path)
+                status = tjob.get("status")
+                from_orch = sender == "orchestrator"
+                max_wakes = int(tjob.get("max_wakes", 0))
+                wake_count = int(tjob.get("wake_count", 0))
+
+                if status == "killed" or tjob.get("worktree_cleaned") or not Path(tjob["cwd"]).is_dir():
+                    wake_info["reason"] = f"target not wakeable (status={status}, cleaned={tjob.get('worktree_cleaned')})"
+                elif not from_orch and hop > MAX_WAKE_HOPS:
+                    wake_info["reason"] = f"max_hops_exceeded ({hop} > {MAX_WAKE_HOPS})"
+                elif not from_orch and wake_count >= max_wakes:
+                    wake_info["reason"] = f"max_wakes_reached ({wake_count}/{max_wakes})"
+                elif status in ("starting", "running") and pid_alive(tjob.get("supervisor_pid")):
+                    # Coalesced end-of-turn wakeup will pick this up automatically
+                    wake_info["deferred"] = True
+                    wake_info["reason"] = "target_running_will_coalesce_at_turn_end"
+                elif not tjob.get("session_id"):
+                    wake_info["reason"] = "target has no session_id yet"
+                else:
+                    unread = board_unread_for(state_dir, recipient, include_all=False)
+                    to_deliver = unread or [entry]
+                    _set_cursor(state_dir, recipient, max(int(m["seq"]) for m in to_deliver))
+                    wake_prompt = _format_wake_prompt(to_deliver)
+                    sup_pid = _dispatch_turn_locked(
+                        state_dir,
+                        tjob,
+                        prompt=wake_prompt,
+                        resume_session_id=tjob["session_id"],
+                        model=tjob.get("model"),
+                        effort=tjob.get("effort"),
+                        timeout_s=int(tjob.get("timeout_s", 1800)),
+                        extra_args=[],
+                        is_wake=not from_orch,
+                        wake_hop=hop,
+                    )
+                    wake_info["woken"] = True
+                    wake_info["turn"] = tjob["current_turn"]
+                    wake_info["supervisor_pid"] = sup_pid
+
+    print(json.dumps({"message": entry, "wake": wake_info}, indent=2))
+    return 0
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    actor = args.for_actor or os.environ.get("COALITION_JOB_ID") or os.environ.get("MHO_JOB_ID") or "orchestrator"
+    if args.all:
+        msgs = [
+            m
+            for m in _read_board_unlocked(state_dir)
+            if m.get("to") == actor or (m.get("to") == "all" and m.get("from") != actor)
+        ]
+    else:
+        msgs = board_unread_for(state_dir, actor, include_all=True)
+
+    if args.ack and msgs:
+        _set_cursor(state_dir, actor, max(int(m["seq"]) for m in msgs))
+
+    print(json.dumps({"actor": actor, "count": len(msgs), "messages": msgs}, indent=2))
+    return 0
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    msgs = _read_board_unlocked(state_dir)
+    if args.since is not None:
+        msgs = [m for m in msgs if int(m.get("seq", 0)) > args.since]
+    if args.to:
+        msgs = [m for m in msgs if m.get("to") == args.to]
+    if args.from_actor:
+        msgs = [m for m in msgs if m.get("from") == args.from_actor]
+    if args.tail and args.tail > 0:
+        msgs = msgs[-args.tail :]
+    print(json.dumps({"state_dir": str(state_dir), "count": len(msgs), "messages": msgs}, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="orchestrate.py", description="Coalition — multi-harness AI CLI orchestrator")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # discover
+    sp = sub.add_parser("discover", help="Resolve agy, claude, codex executables and versions")
+    sp.add_argument("--list-models", action="store_true", help="Also run 'agy models'")
+    sp.set_defaults(func=cmd_discover)
+
+    # preflight
+    sp = sub.add_parser("preflight", help="Verify pinned harness:model[:effort] specs in parallel")
+    sp.add_argument("spec", nargs="+", help="Format: harness[:model[:effort]]")
+    sp.add_argument("--timeout", type=int, default=60, help="Per-spec timeout in seconds (default: 60)")
+    sp.set_defaults(func=cmd_preflight)
+
+    # spawn
+    sp = sub.add_parser("spawn", help="Launch a headless worker (async by default)")
+    sp.add_argument("--harness", required=True, choices=["agy", "claude", "codex"])
+    sp.add_argument("--model", default=None, help="Pinned model ID")
+    sp.add_argument("--effort", default=None, help="Reasoning effort (low|medium|high|...)")
+    sp.add_argument("--name", default=None, help="Short human-readable worker name")
+    sp.add_argument("--prompt", default=None, help="Prompt string, or '-' to read stdin")
+    sp.add_argument("--prompt-file", default=None, help="Path to a file containing the prompt")
+    sp.add_argument("--cwd", default=None, help="Repo or working directory (default: current dir)")
+    sp.add_argument("--state-dir", default=None, help="Override orchestrator state directory")
+    sp.add_argument("--no-worktree", action="store_true", help="Run directly in --cwd without creating a git worktree")
+    sp.add_argument("--read-only", action="store_true", help="Run in read-only/plan mode without creating a worktree")
+    sp.add_argument("--worktree-path", default=None, help="Explicit path for the new git worktree")
+    sp.add_argument("--branch", default=None, help="Explicit branch name for the new git worktree")
+    sp.add_argument("--base", default="HEAD", help="Git ref to branch worktree from (default: HEAD)")
+    sp.add_argument("--timeout", type=int, default=1800, help="Hard wall-clock timeout in seconds (default: 1800)")
+    sp.add_argument("--max-wakes", type=int, default=0, help="Max peer-initiated wakes allowed (default: 0 = opt-in)")
+    sp.add_argument("--terse", action="store_true", help="Append compact terse + minimal-diff contract")
+    sp.add_argument("--env", action="append", help="Extra env var KEY=VALUE (repeatable)")
+    sp.add_argument("--extra-arg", action="append", help="Extra raw CLI arg passed to harness (repeatable)")
+    sp.add_argument("--wait", action="store_true", help="Wait synchronously until the worker finishes")
+    sp.set_defaults(func=cmd_spawn)
+
+    # resume
+    sp = sub.add_parser("resume", help="Send a follow-up prompt to an existing worker session")
+    sp.add_argument("job_id", help="Existing job_id to resume")
+    sp.add_argument("--prompt", default=None, help="Follow-up prompt string, or '-' to read stdin")
+    sp.add_argument("--prompt-file", default=None, help="Path to file containing follow-up prompt")
+    sp.add_argument("--session-id", default=None, help="Override recorded session_id")
+    sp.add_argument("--model", default=None, help="Override model for this turn")
+    sp.add_argument("--effort", default=None, help="Override effort for this turn")
+    sp.add_argument("--timeout", type=int, default=None, help="Override timeout in seconds")
+    sp.add_argument("--terse", action="store_true", help="Append compact terse contract")
+    sp.add_argument("--extra-arg", action="append", help="Extra raw CLI arg (repeatable)")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.add_argument("--wait", action="store_true", help="Wait synchronously for this turn to finish")
+    sp.set_defaults(func=cmd_resume)
+
+    # status
+    sp = sub.add_parser("status", help="Show status of one or all jobs")
+    sp.add_argument("job_id", nargs="?", default=None)
+    sp.add_argument("--active", action="store_true", help="Only show starting/running jobs")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_status)
+
+    # wait
+    sp = sub.add_parser("wait", help="Wait for job(s) to finish (exits 124 on timeout)")
+    sp.add_argument("job_id", nargs="*", help="Job IDs to wait on (default: all active)")
+    sp.add_argument("--any", action="store_true", help="Return as soon as any watched job finishes")
+    sp.add_argument("--timeout", type=int, default=None, help="Max seconds to wait")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_wait)
+
+    # collect
+    sp = sub.add_parser("collect", help="Collect full result, final message, and live git verification")
+    sp.add_argument("job_id")
+    sp.add_argument("--turn", type=int, default=None)
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_collect)
+
+    # logs
+    sp = sub.add_parser("logs", help="Tail stdout, stderr, or final message of a job")
+    sp.add_argument("job_id")
+    sp.add_argument("--stream", choices=["stdout", "stderr", "final"], default="stdout")
+    sp.add_argument("--turn", type=int, default=None)
+    sp.add_argument("--tail", type=int, default=80, help="Lines to show (0 = all)")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_logs)
+
+    # kill
+    sp = sub.add_parser("kill", help="Terminate a running job and its process tree")
+    sp.add_argument("job_id")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_kill)
+
+    # cleanup
+    sp = sub.add_parser("cleanup", help="Remove a job's git worktree (and optionally branch)")
+    sp.add_argument("job_id")
+    sp.add_argument("--delete-branch", action="store_true", help="Also delete the worker's git branch")
+    sp.add_argument("--force", action="store_true", help="Force removal even if running, dirty, or unmerged")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_cleanup)
+
+    # prune
+    sp = sub.add_parser("prune", help="Remove metadata for finished jobs with no remaining worktree")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_prune)
+
+    # post
+    sp = sub.add_parser("post", help="Post a message to the shared inter-agent board")
+    sp.add_argument("--to", required=True, help="Recipient job_id, 'orchestrator', or 'all'")
+    sp.add_argument("--body", default=None, help="Message text, or '-' to read stdin (max 8KB)")
+    sp.add_argument("--body-file", default=None, help="Path to file containing message text")
+    sp.add_argument("--kind", choices=["note", "question", "blocker", "handoff"], default="note")
+    sp.add_argument("--from", dest="from_actor", default=None, help="Sender ID (default: $COALITION_JOB_ID or 'orchestrator')")
+    sp.add_argument("--wake", action="store_true", help="Wake idle single-recipient peer (requires target --max-wakes > 0)")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_post)
+
+    # inbox
+    sp = sub.add_parser("inbox", help="Read messages addressed to an actor (default: unread only)")
+    sp.add_argument("--for", dest="for_actor", default=None, help="Actor ID (default: $COALITION_JOB_ID or 'orchestrator')")
+    sp.add_argument("--all", action="store_true", help="Show all messages, ignoring read cursor")
+    sp.add_argument("--ack", action="store_true", help="Advance read cursor to latest returned message")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_inbox)
+
+    # board
+    sp = sub.add_parser("board", help="Read-only audit view of the shared board")
+    sp.add_argument("--tail", type=int, default=40, help="Show last N messages (0 = all)")
+    sp.add_argument("--since", type=int, default=None, help="Only show messages with seq > N")
+    sp.add_argument("--to", default=None, help="Filter by recipient")
+    sp.add_argument("--from", dest="from_actor", default=None, help="Filter by sender")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.set_defaults(func=cmd_board)
+
+    # internal supervisor
+    sp = sub.add_parser("_supervise", help=argparse.SUPPRESS)
+    sp.add_argument("--state-dir", required=True)
+    sp.add_argument("--job-id", required=True)
+    sp.add_argument("--turn", type=int, required=True)
+    sp.set_defaults(func=cmd_supervise)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
