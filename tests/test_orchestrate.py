@@ -357,6 +357,101 @@ print("TEXT_OK:" + sys.argv[-1])
         )
         self.assertIn("TEXT_OK:HelloText", col_txt["final_message"])
 
+    def test_quota_rate_limit_cooldown_and_failover(self) -> None:
+        mock_rl = _make_mock_cli(
+            self.td,
+            "mock-rl",
+            """#!/usr/bin/env python3
+import sys
+sys.stderr.write("Error: HTTP 429 Too Many Requests - usage limit reached, try again in 15 minutes.\\n")
+sys.exit(1)
+""",
+        )
+        cfg_path = self.td / "rl_harnesses.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "harnesses": {
+                        "rl-cli": {
+                            "exe": str(mock_rl),
+                            "prompt_via": "stdin",
+                            "invoke": ["run"],
+                            "output_format": "text",
+                            "max_concurrent": 1,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Spawn without fallback -> marks status=rate_limited and sets ~15m cooldown
+        sp1 = self._orch(
+            "spawn",
+            "--harness", "rl-cli",
+            "--harnesses-file", str(cfg_path),
+            "--cwd", str(self.repo),
+            "--state-dir", str(self.state_dir),
+            "--wait",
+            "--prompt", "Try task",
+            check=False,
+        )
+        self.assertEqual(sp1.returncode, 1)
+        sp1_json = json.loads(sp1.stdout)
+        self.assertEqual(sp1_json["status"], "rate_limited")
+
+        q1 = json.loads(
+            self._orch("quota", "--harnesses-file", str(cfg_path), "--state-dir", str(self.state_dir)).stdout
+        )
+        self.assertFalse(q1["harnesses"]["rl-cli"]["available_now"])
+        self.assertGreater(q1["harnesses"]["rl-cli"]["cooldown_remaining_s"], 800)
+
+        # 2. Second spawn without fallback or --ignore-cooldown must fail fast
+        blocked = self._orch(
+            "spawn",
+            "--harness", "rl-cli",
+            "--harnesses-file", str(cfg_path),
+            "--cwd", str(self.repo),
+            "--state-dir", str(self.state_dir),
+            "--prompt", "Blocked task",
+            check=False,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("harness_unavailable", blocked.stderr)
+
+        # 3. Clear cooldown, then spawn with --fallback claude:mock-opus -> live end-of-turn failover in same worktree!
+        self._orch(
+            "quota", "--clear", "rl-cli", "--harnesses-file", str(cfg_path), "--state-dir", str(self.state_dir)
+        )
+        sp_fb = json.loads(
+            self._orch(
+                "spawn",
+                "--harness", "rl-cli",
+                "--fallback", "claude:mock-opus",
+                "--harnesses-file", str(cfg_path),
+                "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir),
+                "--wait",
+                "--prompt", "Solve with failover",
+            ).stdout
+        )
+        self.assertEqual(sp_fb["status"], "completed")
+        self.assertEqual(sp_fb["harness"], "claude")
+        self.assertEqual(len(sp_fb["failovers"]), 1)
+        self.assertEqual(sp_fb["failovers"][0]["from_harness"], "rl-cli")
+        self.assertEqual(sp_fb["failovers"][0]["to_harness"], "claude")
+
+        # Verify claude usage tokens were recorded in quota ledger
+        q2 = json.loads(
+            self._orch("quota", "--harnesses-file", str(cfg_path), "--state-dir", str(self.state_dir)).stdout
+        )
+        self.assertGreaterEqual(q2["harnesses"]["claude"]["total_input_tokens"], 10)
+        self.assertGreaterEqual(q2["harnesses"]["claude"]["turns_1h"], 1)
+
+        # Cleanup worktrees
+        self._orch("cleanup", sp1_json["job_id"], "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+        self._orch("cleanup", sp_fb["job_id"], "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

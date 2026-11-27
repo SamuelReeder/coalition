@@ -80,6 +80,7 @@ Open **any** installed harness (`claude`, `codex`, or `agy`) inside a project re
 | **Verified mutation collection** | Never trusts exit code `0` alone: `collect` verifies `HEAD`, `commits_ahead`, `dirty_files`, `diff_stat`, and model match. |
 | **Multi-turn session resume** | `resume <job_id>` continues a finished worker's native session inside its existing worktree. |
 | **Inter-agent message board** | Locked append-only `board.jsonl` with `post`, `inbox --ack`, `board`, and opt-in budgeted peer wakeups (`--max-wakes N`, default `0`, 3-hop cap, coalesced end-of-turn delivery). |
+| **Usage limits & failover** | Detects 429/rate-limit/quota errors (`status: "rate_limited"`), parses reset windows into a per-harness `quota` ledger (1h/24h turns, tokens, cost, cooldowns, optional soft caps), and supports opt-in same-worktree `--fallback`. |
 | **Safe cleanup** | `cleanup` refuses to delete running jobs, dirty worktrees, or unmerged branches unless `--force` is passed. |
 
 ---

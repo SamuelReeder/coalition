@@ -91,6 +91,8 @@ Key flags:
 - `--read-only`: Runs in read-only/plan mode without creating a worktree.
 - `--no-worktree`: Runs directly in `--cwd` (note: still has write permissions unless `--read-only` is set).
 - `--max-wakes N`: Allow up to `N` peer-initiated board wakeups (default `0` = passive board only; opt-in per collaborative lane, e.g. `--max-wakes 2`).
+- `--fallback harness[:model[:effort]]`: Opt-in failover target (repeatable) if the primary harness hits a rate/usage limit or is in cooldown — hands off in the **same worktree** preserving partial edits.
+- `--ignore-cooldown`: Bypass active cooldown/soft-limit checks when spawning.
 - `--base <ref>`: Branch the worktree from a specific commit/branch (default `HEAD`).
 - `--env KEY=VAL`: Repeatable per-lane environment variables.
 - `--wait`: Block until this worker finishes (exits `124` on timeout).
@@ -133,8 +135,12 @@ Never trust exit code `0` alone. Always inspect `collect` output, which verifies
 `model_mismatch`, and the final message.
 
 ```bash
-# Overview of active workers + unread board count
+# Overview of active workers + unread board count + quota alerts
 python3 scripts/orchestrate.py status --active
+
+# Inspect per-harness usage ledger, active cooldowns, and soft limits
+python3 scripts/orchestrate.py quota
+python3 scripts/orchestrate.py quota --clear <harness>
 
 # Wait until ANY active worker finishes (reactive loop) or ALL finish
 # Returns exit code 124 and timed_out=true if --timeout expires

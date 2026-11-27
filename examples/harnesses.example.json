@@ -28,6 +28,9 @@
       "session_id_keys": ["session_id", "conversation_id", "id"],
       "result_keys": ["result", "response", "text", "output"],
       "model_keys": ["model", "model_id"],
+      "max_concurrent": 2,
+      "max_turns_per_hour": 30,
+      "cooldown_default_s": 900,
       "skill_dir": "~/.my-agent-cli/skills/coalition"
     }
   }

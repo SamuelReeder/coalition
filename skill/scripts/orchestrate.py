@@ -765,6 +765,13 @@ def parse_harness_output(
                 parsed["model_reported"] = str(ev["model"])
             if ev_type in ("error", "turn.failed"):
                 parsed["is_error"] = True
+            if ev_type == "turn.completed" and isinstance(ev.get("usage"), dict):
+                u = ev["usage"]
+                parsed["usage"] = {
+                    "input_tokens": int(u.get("input_tokens") or 0),
+                    "output_tokens": int(u.get("output_tokens") or 0),
+                    "cached_tokens": int(u.get("cached_input_tokens") or 0),
+                }
             item = ev.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 txt = item.get("text")
@@ -842,10 +849,23 @@ def parse_harness_output(
         model_usage = data.get("modelUsage")
         if isinstance(model_usage, dict) and model_usage:
             parsed["model_reported"] = ", ".join(model_usage.keys())
+            in_tok = sum(int(v.get("inputTokens") or 0) for v in model_usage.values() if isinstance(v, dict))
+            out_tok = sum(int(v.get("outputTokens") or 0) for v in model_usage.values() if isinstance(v, dict))
+            cache_tok = sum(
+                int(v.get("cacheReadInputTokens") or 0) + int(v.get("cacheCreationInputTokens") or 0)
+                for v in model_usage.values()
+                if isinstance(v, dict)
+            )
+            parsed["usage"] = {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cached_tokens": cache_tok,
+            }
         elif data.get("model"):
             parsed["model_reported"] = str(data["model"])
         if data.get("total_cost_usd") is not None:
             parsed["cost_usd"] = data["total_cost_usd"]
+            parsed.setdefault("usage", {})["cost_usd"] = float(data["total_cost_usd"])
     else:
         for key in res_keys:
             val = data.get(key)
@@ -857,7 +877,234 @@ def parse_harness_output(
             if data.get(key):
                 parsed["model_reported"] = str(data[key])
                 break
+        if isinstance(data.get("usage"), dict):
+            u = data["usage"]
+            parsed["usage"] = {
+                "input_tokens": int(u.get("input_tokens") or u.get("prompt_tokens") or 0),
+                "output_tokens": int(u.get("output_tokens") or u.get("completion_tokens") or 0),
+                "cached_tokens": int(u.get("cached_tokens") or u.get("cached_input_tokens") or 0),
+            }
+        if data.get("total_cost_usd") is not None or data.get("cost_usd") is not None:
+            c = float(data.get("total_cost_usd") if data.get("total_cost_usd") is not None else data.get("cost_usd"))
+            parsed["cost_usd"] = c
+            parsed.setdefault("usage", {})["cost_usd"] = c
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Usage Ledger, Rate-Limit Detection & Failover
+# ---------------------------------------------------------------------------
+
+RATE_LIMIT_PATTERNS = [
+    re.compile(r"rate[\s_-]*limit", re.IGNORECASE),
+    re.compile(r"too many requests", re.IGNORECASE),
+    re.compile(r"\bhttp\s*429\b|\bstatus[:\s]+429\b|\b429\s+too\s+many", re.IGNORECASE),
+    re.compile(r"usage[\s_-]*limit", re.IGNORECASE),
+    re.compile(r"quota[\s_-]*exceeded|resource_exhausted|out of quota", re.IGNORECASE),
+    re.compile(r"hit your limit|limit reached|overloaded|capacity exhausted", re.IGNORECASE),
+    re.compile(r"credit balance is too low|insufficient_quota", re.IGNORECASE),
+]
+
+
+def _parse_retry_seconds(text: str, default_s: int = 900) -> int:
+    """Extract an approximate retry/cooldown duration in seconds from error text."""
+    # e.g. "in 2h 30m", "in 1 hour 15 minutes", "in 45m", "retry after 120s"
+    m_hm = re.search(r"(\d+)\s*h(?:ours?|rs?)?\s*(\d+)\s*m(?:in(?:utes?)?)?", text, re.IGNORECASE)
+    if m_hm:
+        return max(30, int(m_hm.group(1)) * 3600 + int(m_hm.group(2)) * 60)
+    m_single = re.search(
+        r"(?:try again in|retry[- ]?after|resets? in|wait)\s+(\d+)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:our)?s?)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_single:
+        val = int(m_single.group(1))
+        unit = m_single.group(2).lower()
+        if unit.startswith("h"):
+            return max(30, val * 3600)
+        if unit.startswith("m"):
+            return max(30, val * 60)
+        return max(5, val)
+    return default_s
+
+
+def detect_rate_limit(
+    stdout_text: str, stderr_text: str, *, exit_code: int, is_error: bool, default_cooldown_s: int = 900
+) -> tuple[bool, str | None, int]:
+    """Return (is_rate_limited, reason_snippet, cooldown_s)."""
+    if exit_code == 0 and not is_error:
+        return False, None, 0
+    combined = f"{stderr_text}\n{stdout_text}"
+    for pat in RATE_LIMIT_PATTERNS:
+        m = pat.search(combined)
+        if m:
+            start = max(0, m.start() - 60)
+            end = min(len(combined), m.end() + 140)
+            snippet = " ".join(combined[start:end].split())
+            cooldown_s = _parse_retry_seconds(combined, default_s=default_cooldown_s)
+            return True, snippet, cooldown_s
+    return False, None, 0
+
+
+def _quota_path(state_dir: Path) -> Path:
+    return state_dir / "quota.json"
+
+
+def _quota_lock_path(state_dir: Path) -> Path:
+    return state_dir / "quota.lock"
+
+
+def _load_quota_unlocked(state_dir: Path) -> dict[str, Any]:
+    qp = _quota_path(state_dir)
+    if not qp.is_file():
+        return {"harnesses": {}}
+    try:
+        data = read_json(qp)
+        if isinstance(data, dict) and isinstance(data.get("harnesses"), dict):
+            return data
+    except Exception:
+        pass
+    return {"harnesses": {}}
+
+
+def record_quota_turn(
+    state_dir: Path,
+    *,
+    harness: str,
+    model: str | None,
+    usage: dict[str, Any] | None,
+    rate_limited: bool,
+    rate_limit_reason: str | None,
+    cooldown_s: int,
+) -> None:
+    now_ts = time.time()
+    cutoff_24h = now_ts - 86400
+    with file_lock(_quota_lock_path(state_dir)):
+        q = _load_quota_unlocked(state_dir)
+        entry = q["harnesses"].setdefault(
+            harness,
+            {
+                "total_turns": 0,
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_cached_tokens": 0,
+                "total_cost_usd": 0.0,
+                "recent_turns": [],
+                "cooldown_until": None,
+                "last_rate_limit_reason": None,
+            },
+        )
+        u = usage or {}
+        in_t = int(u.get("input_tokens") or 0)
+        out_t = int(u.get("output_tokens") or 0)
+        cache_t = int(u.get("cached_tokens") or 0)
+        cost = float(u.get("cost_usd") or 0.0)
+
+        entry["total_turns"] = int(entry.get("total_turns", 0)) + 1
+        entry["total_input_tokens"] = int(entry.get("total_input_tokens", 0)) + in_t
+        entry["total_output_tokens"] = int(entry.get("total_output_tokens", 0)) + out_t
+        entry["total_cached_tokens"] = int(entry.get("total_cached_tokens", 0)) + cache_t
+        entry["total_cost_usd"] = round(float(entry.get("total_cost_usd", 0.0)) + cost, 6)
+
+        recent = [r for r in entry.get("recent_turns", []) if float(r.get("ts", 0)) >= cutoff_24h]
+        recent.append(
+            {
+                "ts": now_ts,
+                "model": model,
+                "input_tokens": in_t,
+                "output_tokens": out_t,
+                "cached_tokens": cache_t,
+                "cost_usd": cost,
+                "rate_limited": rate_limited,
+            }
+        )
+        entry["recent_turns"] = recent[-500:]
+        if rate_limited:
+            entry["cooldown_until"] = now_ts + max(5, cooldown_s)
+            entry["last_rate_limit_reason"] = rate_limit_reason
+            entry["last_rate_limit_at"] = utc_now()
+        atomic_write_json(_quota_path(state_dir), q)
+
+
+def _count_active_jobs_by_harness(state_dir: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for jid in _list_job_ids(state_dir):
+        jpath = state_dir / "jobs" / jid / "job.json"
+        if not jpath.is_file():
+            continue
+        try:
+            j = read_json(jpath)
+        except Exception:
+            continue
+        if j.get("status") in ("starting", "running"):
+            sup = j.get("supervisor_pid")
+            if sup is None or pid_alive(sup):
+                h = str(j.get("harness", ""))
+                counts[h] = counts.get(h, 0) + 1
+    return counts
+
+
+def evaluate_harness_quota(
+    state_dir: Path, harness: str, adapter: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    now_ts = time.time()
+    q = _load_quota_unlocked(state_dir)
+    entry = q["harnesses"].get(harness, {})
+    recent = entry.get("recent_turns", [])
+    recent_1h = [r for r in recent if float(r.get("ts", 0)) >= now_ts - 3600]
+    recent_24h = [r for r in recent if float(r.get("ts", 0)) >= now_ts - 86400]
+
+    turns_1h = len(recent_1h)
+    tokens_1h = sum(int(r.get("input_tokens", 0)) + int(r.get("output_tokens", 0)) for r in recent_1h)
+    active_counts = _count_active_jobs_by_harness(state_dir)
+    active_jobs = active_counts.get(harness, 0)
+
+    cooldown_until = entry.get("cooldown_until")
+    cooldown_rem = max(0, int(round(float(cooldown_until) - now_ts))) if cooldown_until else 0
+
+    cfg = adapter or {}
+    max_conc = cfg.get("max_concurrent")
+    max_tph = cfg.get("max_turns_per_hour")
+    max_tokph = cfg.get("max_tokens_per_hour")
+
+    reasons: list[str] = []
+    if cooldown_rem > 0:
+        reasons.append(f"rate_limited_cooldown ({cooldown_rem}s remaining)")
+    if max_conc is not None and active_jobs >= int(max_conc):
+        reasons.append(f"max_concurrent_reached ({active_jobs}/{max_conc})")
+    if max_tph is not None and turns_1h >= int(max_tph):
+        reasons.append(f"max_turns_per_hour_reached ({turns_1h}/{max_tph})")
+    if max_tokph is not None and tokens_1h >= int(max_tokph):
+        reasons.append(f"max_tokens_per_hour_reached ({tokens_1h}/{max_tokph})")
+
+    return {
+        "harness": harness,
+        "available_now": len(reasons) == 0,
+        "unavailable_reasons": reasons,
+        "active_jobs": active_jobs,
+        "cooldown_remaining_s": cooldown_rem,
+        "last_rate_limit_reason": entry.get("last_rate_limit_reason") if cooldown_rem > 0 else None,
+        "turns_1h": turns_1h,
+        "turns_24h": len(recent_24h),
+        "total_turns": int(entry.get("total_turns", 0)),
+        "tokens_1h": tokens_1h,
+        "total_input_tokens": int(entry.get("total_input_tokens", 0)),
+        "total_output_tokens": int(entry.get("total_output_tokens", 0)),
+        "total_cost_usd": round(float(entry.get("total_cost_usd", 0.0)), 6),
+        "limits": {
+            "max_concurrent": max_conc,
+            "max_turns_per_hour": max_tph,
+            "max_tokens_per_hour": max_tokph,
+        },
+    }
+
+
+def _parse_spec(raw_spec: str) -> tuple[str, str | None, str | None]:
+    parts = raw_spec.split(":")
+    h = parts[0].strip().lower()
+    m = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    e = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+    return h, m, e
 
 
 # ---------------------------------------------------------------------------
@@ -1172,8 +1419,25 @@ def cmd_supervise(args: argparse.Namespace) -> int:
     git_info = git_verify_state(cwd, job.get("base_commit"))
     model_reported = parsed.get("model_reported")
     model_mismatch = check_model_mismatch(model, model_reported)
+    default_cd = int((job.get("adapter") or {}).get("cooldown_default_s", 900))
+    is_rate_limited, rl_reason, rl_cooldown_s = detect_rate_limit(
+        stdout_text,
+        stderr_text,
+        exit_code=exit_code,
+        is_error=bool(parsed.get("is_error")),
+        default_cooldown_s=default_cd,
+    )
+    record_quota_turn(
+        state_dir,
+        harness=harness,
+        model=model_reported or model,
+        usage=parsed.get("usage"),
+        rate_limited=is_rate_limited,
+        rate_limit_reason=rl_reason,
+        cooldown_s=rl_cooldown_s,
+    )
 
-    # Atomically finalize job.json and check for coalesced end-of-turn peer wakes
+    # Atomically finalize job.json and check for failover or coalesced end-of-turn peer wakes
     with file_lock(_job_lock_path(state_dir, job_id)):
         latest_job = read_json(job_path)
         if latest_job.get("status") == "killed":
@@ -1182,6 +1446,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
             final_status = "timed_out"
         elif exit_code == 0 and not parsed.get("is_error"):
             final_status = "completed"
+        elif is_rate_limited:
+            final_status = "rate_limited"
         else:
             final_status = "failed"
 
@@ -1190,6 +1456,9 @@ def cmd_supervise(args: argparse.Namespace) -> int:
             "status": final_status,
             "exit_code": exit_code,
             "timed_out": timed_out,
+            "rate_limited": is_rate_limited,
+            "rate_limit_reason": rl_reason,
+            "cooldown_s": rl_cooldown_s if is_rate_limited else 0,
             "started_at": started_at,
             "finished_at": finished_at,
             "elapsed_s": elapsed_s,
@@ -1207,6 +1476,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
             "stderr_tail": stderr_text[-600:] if stderr_text else "",
             "git_verification": git_info,
         }
+        if parsed.get("usage"):
+            turn_result["usage"] = parsed["usage"]
         if "cost_usd" in parsed:
             turn_result["cost_usd"] = parsed["cost_usd"]
 
@@ -1217,6 +1488,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         latest_job["updated_at"] = finished_at
         latest_job["finished_at"] = finished_at
         latest_job["elapsed_s"] = elapsed_s
+        if is_rate_limited:
+            latest_job["rate_limit_reason"] = rl_reason
         if turn_result["session_id"]:
             latest_job["session_id"] = turn_result["session_id"]
         if model_reported:
@@ -1228,6 +1501,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         turns_list.append(
             {
                 "turn": turn_idx,
+                "harness": harness,
+                "model": model_reported or model,
                 "status": final_status,
                 "exit_code": exit_code,
                 "elapsed_s": elapsed_s,
@@ -1236,6 +1511,74 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         )
         latest_job["turns"] = turns_list
         atomic_write_json(job_path, latest_job)
+
+        # Opt-in automatic failover on rate_limited into the SAME worktree
+        if (
+            final_status == "rate_limited"
+            and latest_job.get("fallbacks")
+            and not latest_job.get("worktree_cleaned")
+            and Path(latest_job["cwd"]).is_dir()
+        ):
+            repo_root_p = Path(latest_job["repo_root"]) if latest_job.get("repo_root") else None
+            reg = load_harness_registry(repo_root=repo_root_p, harnesses_file=latest_job.get("harnesses_file"))
+            remaining = list(latest_job.get("fallbacks") or [])
+            chosen: dict[str, Any] | None = None
+            while remaining:
+                cand_spec = remaining.pop(0)
+                fb_h, fb_m, fb_e = _parse_spec(cand_spec)
+                fb_adapter = reg.get(fb_h)
+                if not fb_adapter:
+                    continue
+                fb_exe = resolve_harness_exe(fb_h, adapter=fb_adapter)
+                if not fb_exe:
+                    continue
+                q_eval = evaluate_harness_quota(state_dir, fb_h, adapter=fb_adapter)
+                if not q_eval["available_now"]:
+                    continue
+                chosen = {
+                    "spec": cand_spec,
+                    "harness": fb_h,
+                    "exe": fb_exe,
+                    "adapter": fb_adapter,
+                    "model": fb_m,
+                    "effort": fb_e,
+                }
+                break
+            if chosen:
+                orig_prompt = (job_dir / "turns" / "turn-001" / "prompt.txt").read_text(encoding="utf-8")
+                handoff_prompt = (
+                    f"[Automatic Failover] Previous worker ({harness}) hit a usage/rate limit "
+                    f"({rl_reason}). Inspect any partial edits already present in this worktree "
+                    f"(`git status`, `git diff`, `git log -n 3`) and complete the original task:\n\n"
+                    f"{orig_prompt}"
+                )
+                latest_job.setdefault("failovers", []).append(
+                    {
+                        "from_harness": harness,
+                        "to_harness": chosen["harness"],
+                        "to_model": chosen["model"],
+                        "reason": rl_reason,
+                        "at": utc_now(),
+                    }
+                )
+                latest_job["fallbacks"] = remaining
+                latest_job["harness"] = chosen["harness"]
+                latest_job["exe"] = chosen["exe"]
+                latest_job["adapter"] = chosen["adapter"]
+                latest_job["model"] = chosen["model"]
+                latest_job["effort"] = chosen["effort"]
+                latest_job["session_id"] = None
+                _dispatch_turn_locked(
+                    state_dir,
+                    latest_job,
+                    prompt=handoff_prompt,
+                    resume_session_id=None,
+                    model=chosen["model"],
+                    effort=chosen["effort"],
+                    timeout_s=int(latest_job.get("timeout_s", 1800)),
+                    extra_args=[],
+                )
+                return 0
 
         # Coalesced end-of-turn wakeup if wake messages arrived while running
         if (
@@ -1469,7 +1812,7 @@ def _list_job_ids(state_dir: Path) -> list[str]:
 def _wait_for_jobs(
     state_dir: Path, job_ids: list[str], wait_any: bool, timeout_s: int | None
 ) -> tuple[list[dict[str, Any]], bool]:
-    terminal = {"completed", "failed", "timed_out", "killed"}
+    terminal = {"completed", "failed", "timed_out", "killed", "rate_limited"}
     deadline = time.monotonic() + timeout_s if timeout_s else None
     while True:
         statuses: dict[str, dict[str, Any]] = {}
@@ -1511,7 +1854,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     )
 
     harness_name = args.harness.strip().lower()
-    registry = load_harness_registry(repo_root=repo_root, harnesses_file=getattr(args, "harnesses_file", None))
+    harnesses_file = getattr(args, "harnesses_file", None)
+    registry = load_harness_registry(repo_root=repo_root, harnesses_file=harnesses_file)
     adapter = registry.get(harness_name)
     if not adapter:
         known = ", ".join(sorted(registry.keys()))
@@ -1519,6 +1863,49 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             f"Unknown harness '{harness_name}'. Known harnesses: {known}. "
             "Register custom CLIs in ~/.config/coalition/harnesses.json or .coalition/harnesses.json."
         )
+
+    chosen_model = args.model
+    chosen_effort = args.effort
+    remaining_fallbacks = list(args.fallback or [])
+    rerouted_from: dict[str, Any] | None = None
+
+    if not args.ignore_cooldown:
+        q_eval = evaluate_harness_quota(state_dir, harness_name, adapter=adapter)
+        if not q_eval["available_now"]:
+            # Try explicit user-supplied --fallback specs before failing fast
+            picked = False
+            while remaining_fallbacks:
+                fb_spec = remaining_fallbacks.pop(0)
+                fb_h, fb_m, fb_e = _parse_spec(fb_spec)
+                fb_adapter = registry.get(fb_h)
+                if not fb_adapter or not resolve_harness_exe(fb_h, adapter=fb_adapter):
+                    continue
+                fb_q = evaluate_harness_quota(state_dir, fb_h, adapter=fb_adapter)
+                if fb_q["available_now"]:
+                    rerouted_from = {
+                        "harness": harness_name,
+                        "model": chosen_model,
+                        "reasons": q_eval["unavailable_reasons"],
+                    }
+                    harness_name = fb_h
+                    adapter = fb_adapter
+                    chosen_model = fb_m
+                    chosen_effort = fb_e
+                    picked = True
+                    break
+            if not picked:
+                raise SystemExit(
+                    json.dumps(
+                        {
+                            "error": "harness_unavailable",
+                            "harness": harness_name,
+                            "reasons": q_eval["unavailable_reasons"],
+                            "cooldown_remaining_s": q_eval["cooldown_remaining_s"],
+                            "hint": "Pick another healthy harness, pass --fallback harness:model, or --ignore-cooldown.",
+                        },
+                        indent=2,
+                    )
+                )
 
     exe = resolve_harness_exe(harness_name, adapter=adapter)
     if not exe:
@@ -1557,8 +1944,11 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         "harness": harness_name,
         "exe": exe,
         "adapter": adapter,
-        "model": args.model,
-        "effort": args.effort,
+        "harnesses_file": harnesses_file,
+        "fallbacks": remaining_fallbacks,
+        "failovers": ([rerouted_from] if rerouted_from else []),
+        "model": chosen_model,
+        "effort": chosen_effort,
         "timeout_s": args.timeout,
         "read_only": bool(args.read_only),
         "max_wakes": int(args.max_wakes),
@@ -1591,8 +1981,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             job_record,
             prompt=prompt,
             resume_session_id=None,
-            model=args.model,
-            effort=args.effort,
+            model=chosen_model,
+            effort=chosen_effort,
             timeout_s=args.timeout,
             extra_args=args.extra_arg or [],
         )
@@ -1729,16 +2119,63 @@ def cmd_status(args: argparse.Namespace) -> int:
             }
         )
     unread_orch = board_unread_for(state_dir, "orchestrator", include_all=True)
+    cwd = Path(args.cwd).expanduser().resolve() if getattr(args, "cwd", None) else Path.cwd().resolve()
+    reg = load_harness_registry(repo_root=git_repo_root(cwd), harnesses_file=getattr(args, "harnesses_file", None))
+    q_data = _load_quota_unlocked(state_dir)
+    quota_alerts: dict[str, Any] = {}
+    for h in sorted(set(reg.keys()) | set(q_data.get("harnesses", {}).keys())):
+        ev = evaluate_harness_quota(state_dir, h, adapter=reg.get(h))
+        if not ev["available_now"]:
+            quota_alerts[h] = {
+                "reasons": ev["unavailable_reasons"],
+                "cooldown_remaining_s": ev["cooldown_remaining_s"],
+            }
     print(
         json.dumps(
             {
                 "state_dir": str(state_dir),
                 "jobs": rows,
                 "unread_board_messages": len(unread_orch),
+                "quota_alerts": quota_alerts,
             },
             indent=2,
         )
     )
+    return 0
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    state_dir = _resolve_existing_state_dir(args)
+    cwd = Path(args.cwd).expanduser().resolve() if getattr(args, "cwd", None) else Path.cwd().resolve()
+    reg = load_harness_registry(repo_root=git_repo_root(cwd), harnesses_file=getattr(args, "harnesses_file", None))
+
+    if args.clear:
+        h = args.clear.strip().lower()
+        with file_lock(_quota_lock_path(state_dir)):
+            q = _load_quota_unlocked(state_dir)
+            if h in q["harnesses"]:
+                q["harnesses"][h]["cooldown_until"] = None
+                q["harnesses"][h]["last_rate_limit_reason"] = None
+                atomic_write_json(_quota_path(state_dir), q)
+
+    if args.set_cooldown:
+        h = args.set_cooldown[0].strip().lower()
+        secs = int(args.set_cooldown[1])
+        with file_lock(_quota_lock_path(state_dir)):
+            q = _load_quota_unlocked(state_dir)
+            entry = q["harnesses"].setdefault(h, {"total_turns": 0, "recent_turns": []})
+            entry["cooldown_until"] = time.time() + max(0, secs)
+            entry["last_rate_limit_reason"] = f"manual cooldown ({secs}s)"
+            atomic_write_json(_quota_path(state_dir), q)
+
+    q_data = _load_quota_unlocked(state_dir)
+    all_harnesses = sorted(set(reg.keys()) | set(q_data.get("harnesses", {}).keys()))
+    report: dict[str, Any] = {}
+    for h in all_harnesses:
+        ev = evaluate_harness_quota(state_dir, h, adapter=reg.get(h))
+        ev["installed"] = bool(resolve_harness_exe(h, adapter=reg.get(h)))
+        report[h] = ev
+    print(json.dumps({"state_dir": str(state_dir), "harnesses": report}, indent=2))
     return 0
 
 
@@ -2097,6 +2534,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--base", default="HEAD", help="Git ref to branch worktree from (default: HEAD)")
     sp.add_argument("--timeout", type=int, default=1800, help="Hard wall-clock timeout in seconds (default: 1800)")
     sp.add_argument("--max-wakes", type=int, default=0, help="Max peer-initiated wakes allowed (default: 0 = opt-in)")
+    sp.add_argument(
+        "--fallback",
+        action="append",
+        help="Opt-in failover harness[:model[:effort]] if rate-limited or in cooldown (repeatable)",
+    )
+    sp.add_argument(
+        "--ignore-cooldown",
+        action="store_true",
+        help="Dispatch even if harness is in cooldown or at soft limit",
+    )
     sp.add_argument("--terse", action="store_true", help="Append compact terse + minimal-diff contract")
     sp.add_argument("--env", action="append", help="Extra env var KEY=VALUE (repeatable)")
     sp.add_argument("--extra-arg", action="append", help="Extra raw CLI arg passed to harness (repeatable)")
@@ -2125,7 +2572,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--active", action="store_true", help="Only show starting/running jobs")
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--state-dir", default=None)
+    sp.add_argument("--harnesses-file", default=None)
     sp.set_defaults(func=cmd_status)
+
+    # quota
+    sp = sub.add_parser("quota", help="Show per-harness usage ledger, cooldowns, and availability")
+    sp.add_argument("--clear", default=None, help="Clear active cooldown for a harness")
+    sp.add_argument("--set-cooldown", nargs=2, metavar=("HARNESS", "SECONDS"), help="Manually set cooldown seconds")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--state-dir", default=None)
+    sp.add_argument("--harnesses-file", default=None)
+    sp.set_defaults(func=cmd_quota)
 
     # wait
     sp = sub.add_parser("wait", help="Wait for job(s) to finish (exits 124 on timeout)")
