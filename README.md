@@ -1,146 +1,67 @@
+<div align="center">
+
 # Coalition
 
-**Unify the AI CLI subscriptions you already pay for into one orchestrated engineering team.**
+**Throw all your AI CLI subscriptions at one big task.**
 
-Coalition lets you prompt **any one** of your local coding-agent CLIs as the orchestrator, and delegate parallel sub-tasks across all of your other AI CLI subscriptions in isolated git worktrees with pinned models, verified diffs, session resume, and a shared inter-agent message board.
+Unify **Claude Code**, **Codex**, **Antigravity**, **Gemini CLI**, **OpenCode**, and **Copilot** into one orchestrated engineering team — zero API keys, zero extra billing, zero dependencies.
 
-- **Built-in support (zero config):** **Claude Code (`claude`)**, **Codex CLI (`codex`)**, **Antigravity (`agy`)**, **Gemini CLI (`gemini`)**, **OpenCode (`opencode`)**, and **Copilot CLI (`copilot`)**.
-- **Pluggable to any CLI:** Register *any* other coding-agent CLI (Aider, Goose, Cursor, Qwen Code, internal tools, etc.) in ~10 lines of JSON via `~/.config/coalition/harnesses.json` or `.coalition/harnesses.json` (see [examples/harnesses.example.json](./examples/harnesses.example.json)).
-- **Zero API keys, zero extra billing:** Uses the official local CLIs you already installed and authenticated.
-- **Zero dependencies, zero MCP/daemon setup:** Pure Python 3.10+ stdlib (`orchestrate.py`) + a portable cross-harness `SKILL.md`.
-- **Cross-platform:** Linux, macOS, WSL, and native Windows.
+</div>
+
+---
+
+Coalition lets you prompt **any one** of your local coding-agent CLIs as the orchestrator, and delegate parallel work across all your other AI CLI subscriptions in isolated git worktrees — with verified diffs, session resume, rate-limit failover, and a shared message board so agents stay in sync.
 
 ```text
-                You (single prompt in claude, codex, or agy)
-                                    │
-                                    ▼
-                        ┌───────────────────────┐
-                        │   Orchestrator CLI    │  owns main branch, task
-                        │  (claude|codex|agy)   │  decomposition & merges
-                        └──────────┬────────────┘
-                                   │ orchestrate.py
-          ┌────────────────────────┼────────────────────────┐
-          ▼                        ▼                        ▼
-  ┌───────────────┐        ┌───────────────┐        ┌───────────────┐
-  │ Worker: agy   │        │ Worker: claude│        │ Worker: codex │
-  │ worktree #1   │◄──────►│ worktree #2   │◄──────►│ worktree #3   │
-  └───────────────┘        └───────────────┘        └───────────────┘
-                   shared locked board.jsonl + cursors
+                You (single prompt in any CLI you use)
+                                  │
+                                  ▼
+                      ┌───────────────────────┐
+                      │   Orchestrator CLI    │  plans, delegates, verifies
+                      │  (claude|codex|agy…)  │  diffs & merges clean commits
+                      └───────────┬───────────┘
+                                  │
+         ┌────────────────────────┼────────────────────────┐
+         ▼                        ▼                        ▼
+ ┌───────────────┐        ┌───────────────┐        ┌───────────────┐
+ │  Claude Code  │        │   Codex CLI   │        │  Antigravity  │
+ │  worktree #1  │◄──────►│  worktree #2  │◄──────►│  worktree #3  │
+ └───────────────┘        └───────────────┘        └───────────────┘
+                       shared inter-agent board
 ```
+
+## Setup
+
+Paste this prompt into **Claude Code**, **Codex**, **Antigravity**, or whichever coding CLI you use:
+
+> Clone `https://github.com/SamuelReeder/coalition` into `~/coalition`, follow `AGENTS.md` to install the `coalition` skill for my installed CLIs, and verify everything passes.
+
+That's it. Your agent handles installation, CLI discovery, and verification automatically.
+
+## Usage
+
+Once installed, open **any** of your coding CLIs inside a git repo and ask it to use Coalition:
+
+- **Build a big feature in parallel**
+  > Use Coalition to split this feature into independent parts and build them in parallel across my available CLIs. Verify tests before merging anything back to main.
+
+- **Investigate a gnarly bug from multiple angles**
+  > Use Coalition to spin up read-only investigators across my CLIs to diagnose this bug, compare notes on the board, and then have one worker implement the fix.
+
+- **Throw all your tokens at a long/hard task**
+  > Use Coalition to break this into independent sub-problems, run workers in parallel across my subscriptions, and keep going if one hits a rate limit.
+
+You can also watch everything live in a local browser dashboard whenever you want by asking your agent to open Mission Control (`coalition ui`).
+
+## What It Handles Automatically
+
+- **Your existing subscriptions only** — Uses the local CLIs you've already logged into. No API keys, no proxy, no extra billing.
+- **No agents stepping on each other** — Every worker runs in its own isolated git worktree and branch; nothing lands on `main` without verified diffs.
+- **Model pinning** — Preflights every requested model up front and flags silent CLI fallbacks.
+- **Inter-agent coordination** — Workers can share discoveries, interfaces, and blockers through a shared message board.
+- **Rate-limit resilience** — Tracks usage limits and reset windows, pauses/resumes across 5-hour caps, and can fail over to another subscription in the same worktree.
+- **Zero bloat & cross-platform** — Pure Python stdlib, no MCP or daemon setup, works on Linux, macOS, WSL, and Windows. Built-in support for `claude`, `codex`, `agy`, `gemini`, `opencode`, and `copilot`, plus any custom CLI via [`examples/harnesses.example.json`](./examples/harnesses.example.json).
 
 ---
 
-## Install in 10 Seconds
-
-### Option A — Agentic Setup (Recommended)
-Paste this into **Claude Code**, **Codex**, or **Antigravity**:
-
-> Clone `https://github.com/SamuelReeder/coalition` into `~/coalition`, follow `AGENTS.md` to install the `coalition` skill for my installed CLIs, and verify it passes discovery and tests.
-
-### Option B — Manual Setup
-```bash
-git clone https://github.com/SamuelReeder/coalition.git ~/coalition
-cd ~/coalition
-python3 scripts/install.py --verify
-```
-
-On Windows PowerShell:
-```powershell
-git clone https://github.com/SamuelReeder/coalition.git $HOME\coalition
-cd $HOME\coalition
-python scripts\install.py --verify
-```
-
-Sync from WSL to native Windows at the same time:
-```bash
-python3 scripts/install.py --win-user-dir "/mnt/c/Users/<YourWindowsUser>" --verify
-```
-
----
-
-## Quick Usage
-
-Open **any** installed harness (`claude`, `codex`, or `agy`) inside a project repo and prompt it:
-
-> Use the `coalition` skill. Act as the orchestrator: break this task into independent sub-tasks with disjoint file scopes, preflight the models first, and delegate in parallel across:
-> - `agy` (`<your-agy-model>`) for `<lane 1>`
-> - `claude` (`<your-claude-model>`, effort `high`) for `<lane 2>`
-> - `codex` (`<your-codex-model>`, effort `medium`) for `<lane 3>`
-> Have workers post key findings/blockers to the shared board, verify each diff/test run with `collect`, and merge verified commits incrementally.
-
----
-
-## Key Capabilities
-
-| Capability | How Coalition Handles It |
-| --- | --- |
-| **Pinned-model preflight** | `preflight` checks all requested `harness:model[:effort]` specs in parallel and flags `model_mismatch: true` if a CLI silently falls back. |
-| **Git worktree isolation** | Every `spawn` gets its own linked git worktree + branch (`coalition/<job_id>`), with canonical `--git-common-dir` state resolution. |
-| **Async parallel dispatch** | Detached supervisor drains stdout/stderr to logs, enforces hard wall-clock timeouts with full process-tree kill, and supports `wait --any` / `wait --all`. |
-| **Verified mutation collection** | Never trusts exit code `0` alone: `collect` verifies `HEAD`, `commits_ahead`, `dirty_files`, `diff_stat`, and model match. |
-| **Multi-turn session resume** | `resume <job_id>` continues a finished worker's native session inside its existing worktree. |
-| **Inter-agent message board** | Locked append-only `board.jsonl` with `post`, `inbox --ack`, `board`, and opt-in budgeted peer wakeups (`--max-wakes N`, default `0`, 3-hop cap, coalesced end-of-turn delivery). |
-| **Usage limits & failover** | Detects 429/rate-limit/quota errors (`status: "rate_limited"`), parses reset windows into a per-harness `quota` ledger (1h/24h turns, tokens, cost, cooldowns, optional soft caps), and supports opt-in same-worktree `--fallback`. |
-| **Safe cleanup** | `cleanup` refuses to delete running jobs, dirty worktrees, or unmerged branches unless `--force` is passed. |
-
----
-
-## CLI Quick Reference
-
-*(After running `install.py`, you can use `coalition` directly if `~/.local/bin` is on your `PATH`, or `python3 skill/scripts/orchestrate.py`.)*
-
-```bash
-# Discover installed CLIs & verify pinned models
-coalition discover
-coalition preflight claude:<model>:high agy:<model>
-
-# Spawn parallel workers (with optional failover & 5h limit retry)
-coalition spawn --harness agy --model <model> --name lane-a --terse --retry-on-limit --prompt "..."
-coalition spawn --harness claude --model <model> --effort high --fallback codex:<model> --name lane-b --terse --prompt "..."
-coalition spawn --harness codex --model <model> --read-only --name audit --prompt "..."
-
-# Monitor (JSON for agents, --table for terminal, or live web dashboard)
-coalition ui                          # opens Mission Control at http://127.0.0.1:7842
-coalition status --table
-coalition quota --table
-coalition wait --any --timeout 300
-coalition collect <job_id>
-coalition resume <job_id> --prompt "Address the edge case in ..."
-
-# Shared inter-agent board
-coalition post --to all --kind note --body "Interface contract finalized."
-coalition inbox --ack
-coalition board --tail 20
-
-# Safely merge a verified worker branch and clean up
-coalition merge <job_id> --strategy cherry-pick --cleanup
-coalition prune
-
-# Overnight / 5-hour-limit orchestrator watchdog (auto-probes & resumes on limit)
-coalition run-orchestrator --harness claude --model <model> \
-  --fallback codex:<model> --retry-interval 600 --max-retry-wait 21600 \
-  --prompt-file orchestrator-plan.md
-```
-
----
-
-## Starter Prompts (Copy & Paste)
-
-- **Parallel feature build:** *"Use the `coalition` skill. Break this feature into independent modules with disjoint file scopes, preflight my installed CLIs, fan out implementation across `claude` and `codex`, verify tests with `collect`, and integrate with `coalition merge --cleanup`."*
-- **Bug hunt / audit:** *"Use the `coalition` skill. Spawn `--read-only` investigators across `agy`, `claude`, and `codex` to diagnose `<bug>` from different angles, have them post hypotheses to the shared board, then spawn a single fix worker once we converge."*
-- **Math / proofs / granular problem solving:** *"Use the `coalition` skill. Pick the highest-leverage open sub-problems, delegate independent lemmas to parallel workers with `--retry-on-limit`, have them post proved helper signatures to the board, and merge verified proofs one by one."*
-- **Overnight 5-hour-limit run:** Launch with `coalition run-orchestrator --harness claude --model <model> --retry-interval 600 --max-retry-wait 21600 --prompt-file plan.md` so both the orchestrator and its workers automatically pause, probe, and resume when 5-hour windows reset.
-
----
-
-## Running Tests
-
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-Tests use local mock CLIs (zero network calls, zero API usage) and run on Linux, macOS, and Windows.
-
-## License
-
-MIT — see [LICENSE](./LICENSE).
+<sub>**For agents & contributors:** full install, architecture, and CLI details live in [`AGENTS.md`](./AGENTS.md) and [`skill/SKILL.md`](./skill/SKILL.md). Licensed under [MIT](./LICENSE).</sub>
