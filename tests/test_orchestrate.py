@@ -616,6 +616,71 @@ print(json.dumps({{"session_id": "flaky-sess-1", "result": "Recovered OK", "is_e
             srv.server_close()
             self._orch("cleanup", jid, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
 
+    def test_stream_json_codex_error_and_leading_global_flags(self) -> None:
+        # 1. Leading --cwd / --state-dir before subcommand must parse cleanly
+        st = json.loads(
+            self._orch("--cwd", str(self.repo), "--state-dir", str(self.state_dir), "status").stdout
+        )
+        self.assertEqual(st["jobs"], [])
+
+        # 2. Claude stream-json preserves session_id & model even when terminated early (no result event)
+        stream_claude = _make_mock_cli(
+            self.td,
+            "mock-claude-stream",
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "prompt = sys.stdin.read()\n"
+            "print(json.dumps({'type':'system','subtype':'init','session_id':'sess-stream-99','model':'mock-opus-5-5'}), flush=True)\n"
+            "if 'TIMEOUT_ME' in prompt:\n"
+            "    time.sleep(10)\n"
+            "print(json.dumps({'type':'assistant','session_id':'sess-stream-99','message':{'model':'mock-opus-5-5','content':[{'type':'text','text':'Streaming hello'}]}}), flush=True)\n"
+            "print(json.dumps({'type':'result','subtype':'success','session_id':'sess-stream-99','is_error':False,'result':'Stream OK','modelUsage':{'mock-opus-5-5':{'inputTokens':12,'outputTokens':5}}}), flush=True)\n",
+        )
+        self.env["COALITION_CLAUDE_BIN"] = str(stream_claude)
+
+        sp = json.loads(
+            self._orch(
+                "spawn", "--harness", "claude", "--model", "mock-opus-5-5",
+                "--name", "stream-timeout", "--timeout", "1", "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir), "--prompt", "TIMEOUT_ME",
+            ).stdout
+        )
+        jid = sp["job_id"]
+        self._orch("wait", jid, "--state-dir", str(self.state_dir), "--timeout", "15")
+        col = json.loads(self._orch("collect", jid, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(col["job"]["status"], "timed_out")
+        self.assertEqual(col["job"]["session_id"], "sess-stream-99")
+        self.assertEqual(col["job"]["model_reported"], "mock-opus-5-5")
+        self._orch("cleanup", jid, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
+        # 3. Codex turn.failed error message is captured & surfaced in collect
+        err_codex = _make_mock_cli(
+            self.td,
+            "mock-codex-err",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "_ = sys.stdin.read()\n"
+            "print(json.dumps({'type':'thread.started','thread_id':'th-err-1'}))\n"
+            "print(json.dumps({'type':'error','message':'Policy refusal details'}))\n"
+            "print(json.dumps({'type':'turn.failed','error':{'message':'Turn failed due to guardrail'}}))\n"
+            "sys.exit(1)\n",
+        )
+        self.env["COALITION_CODEX_BIN"] = str(err_codex)
+        sp2 = json.loads(
+            self._orch(
+                "spawn", "--harness", "codex", "--model", "mock-astra",
+                "--name", "codex-err", "--cwd", str(self.repo),
+                "--state-dir", str(self.state_dir), "--prompt", "hi",
+            ).stdout
+        )
+        jid2 = sp2["job_id"]
+        self._orch("wait", jid2, "--state-dir", str(self.state_dir), "--timeout", "15")
+        col2 = json.loads(self._orch("collect", jid2, "--state-dir", str(self.state_dir)).stdout)
+        self.assertEqual(col2["job"]["status"], "failed")
+        self.assertEqual(col2["error_message"], "Turn failed due to guardrail")
+        self.assertEqual(col2["turn_result"]["error_message"], "Turn failed due to guardrail")
+        self._orch("cleanup", jid2, "--delete-branch", "--force", "--state-dir", str(self.state_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

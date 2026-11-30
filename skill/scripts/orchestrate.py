@@ -567,9 +567,9 @@ def build_harness_command(
         if effort:
             argv += ["--effort", effort]
         if read_only:
-            argv += ["--permission-mode", "plan", "--output-format", "json"]
+            argv += ["--permission-mode", "plan", "--output-format", "stream-json", "--verbose"]
         else:
-            argv += ["--dangerously-skip-permissions", "--output-format", "json"]
+            argv += ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
         argv += extra_args
         return argv, prompt
 
@@ -725,12 +725,13 @@ def check_model_mismatch(requested: str | None, reported: str | None) -> bool:
 def parse_harness_output(
     harness: str, stdout_text: str, turn_dir: Path, adapter: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Extract session_id, model_reported, final_text, is_error, parse_ok."""
+    """Extract session_id, model_reported, final_text, is_error, error_message, parse_ok."""
     parsed: dict[str, Any] = {
         "session_id": None,
         "model_reported": None,
         "final_text": "",
         "is_error": False,
+        "error_message": None,
         "parse_ok": False,
     }
     cfg = adapter or BUILTIN_HARNESSES.get(harness) or {}
@@ -765,6 +766,14 @@ def parse_harness_output(
                 parsed["model_reported"] = str(ev["model"])
             if ev_type in ("error", "turn.failed"):
                 parsed["is_error"] = True
+                err_obj = ev.get("error")
+                msg = (
+                    err_obj.get("message")
+                    if isinstance(err_obj, dict) and err_obj.get("message")
+                    else ev.get("message")
+                )
+                if isinstance(msg, str) and msg.strip():
+                    parsed["error_message"] = msg.strip()
             if ev_type == "turn.completed" and isinstance(ev.get("usage"), dict):
                 u = ev["usage"]
                 parsed["usage"] = {
@@ -783,6 +792,75 @@ def parse_harness_output(
                 last_agent_text = file_txt
         parsed["final_text"] = last_agent_text
         return parsed
+
+    if use_native and harness == "claude":
+        # Support both streaming JSONL (--output-format stream-json --verbose) and single JSON.
+        events = []
+        for line in stdout_text.splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    events.append(ev)
+            except json.JSONDecodeError:
+                continue
+        if events and any(ev.get("type") in ("system", "assistant", "result", "rate_limit_event") for ev in events):
+            parsed["parse_ok"] = True
+            last_assistant_text = ""
+            result_ev: dict[str, Any] | None = None
+            for ev in events:
+                if ev.get("session_id") and not parsed["session_id"]:
+                    parsed["session_id"] = str(ev["session_id"])
+                if ev.get("type") == "system" and ev.get("model") and not parsed["model_reported"]:
+                    parsed["model_reported"] = str(ev["model"])
+                if ev.get("type") == "assistant":
+                    msg_obj = ev.get("message")
+                    if isinstance(msg_obj, dict):
+                        if msg_obj.get("model") and not parsed["model_reported"]:
+                            parsed["model_reported"] = str(msg_obj["model"])
+                        content = msg_obj.get("content")
+                        if isinstance(content, list):
+                            parts = [
+                                str(blk.get("text"))
+                                for blk in content
+                                if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text")
+                            ]
+                            if parts:
+                                last_assistant_text = "\n".join(parts)
+                if ev.get("type") == "result":
+                    result_ev = ev
+            if result_ev is not None:
+                if result_ev.get("session_id"):
+                    parsed["session_id"] = str(result_ev["session_id"])
+                parsed["final_text"] = str(result_ev.get("result") or last_assistant_text or "")
+                parsed["is_error"] = bool(result_ev.get("is_error", False))
+                if parsed["is_error"]:
+                    err_txt = result_ev.get("result") or result_ev.get("error")
+                    if isinstance(err_txt, str) and err_txt.strip():
+                        parsed["error_message"] = err_txt.strip()
+                model_usage = result_ev.get("modelUsage")
+                if isinstance(model_usage, dict) and model_usage:
+                    parsed["model_reported"] = ", ".join(model_usage.keys())
+                    in_tok = sum(int(v.get("inputTokens") or 0) for v in model_usage.values() if isinstance(v, dict))
+                    out_tok = sum(int(v.get("outputTokens") or 0) for v in model_usage.values() if isinstance(v, dict))
+                    cache_tok = sum(
+                        int(v.get("cacheReadInputTokens") or 0) + int(v.get("cacheCreationInputTokens") or 0)
+                        for v in model_usage.values()
+                        if isinstance(v, dict)
+                    )
+                    parsed["usage"] = {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "cached_tokens": cache_tok,
+                    }
+                if result_ev.get("total_cost_usd") is not None:
+                    parsed["cost_usd"] = result_ev["total_cost_usd"]
+                    parsed.setdefault("usage", {})["cost_usd"] = float(result_ev["total_cost_usd"])
+            else:
+                parsed["final_text"] = last_assistant_text
+            return parsed
 
     output_fmt = str(cfg.get("output_format", "json")).lower()
     sess_keys = tuple(cfg.get("session_id_keys") or ("session_id", "conversation_id", "conversationId", "sessionId", "id"))
@@ -1400,6 +1478,15 @@ def cmd_supervise(args: argparse.Namespace) -> int:
     )
 
     env = os.environ.copy()
+    # Preserve common POSIX user toolchain directories in non-login worker subshells
+    if not IS_WINDOWS:
+        cur_path = env.get("PATH", "")
+        path_parts = [p for p in cur_path.split(os.pathsep) if p]
+        for extra_bin in (Path.home() / ".local" / "bin", Path.home() / ".cargo" / "bin", Path.home() / ".elan" / "bin"):
+            s_bin = str(extra_bin)
+            if extra_bin.is_dir() and s_bin not in path_parts:
+                path_parts.insert(0, s_bin)
+        env["PATH"] = os.pathsep.join(path_parts)
     # Always inject worker self-identity and canonical state_dir
     env["COALITION_STATE_DIR"] = str(state_dir)
     env["COALITION_JOB_ID"] = job_id
@@ -1537,6 +1624,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
             "model_mismatch": model_mismatch,
             "parse_ok": parsed.get("parse_ok", False),
             "is_error": parsed.get("is_error", False),
+            "error_message": parsed.get("error_message"),
             "stdout_log": str(stdout_path),
             "stderr_log": str(stderr_path),
             "final_message_file": str(final_msg_path),
@@ -1556,6 +1644,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         latest_job["updated_at"] = finished_at
         latest_job["finished_at"] = finished_at
         latest_job["elapsed_s"] = elapsed_s
+        if parsed.get("error_message"):
+            latest_job["error_message"] = parsed["error_message"]
         if is_rate_limited:
             latest_job["rate_limit_reason"] = rl_reason
         if turn_result["session_id"]:
@@ -2252,6 +2342,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         if args.active and j.get("status") not in ("starting", "running", "waiting_for_limit"):
             continue
         gv = j.get("git_verification") or {}
+        elapsed_val = j.get("elapsed_s")
+        live_elapsed = False
+        if elapsed_val is None and j.get("status") in ("starting", "running") and j.get("created_at"):
+            try:
+                created_dt = dt.datetime.fromisoformat(str(j["created_at"]))
+                elapsed_val = round(max(0.0, (dt.datetime.now(dt.timezone.utc) - created_dt).total_seconds()), 1)
+                live_elapsed = True
+            except ValueError:
+                elapsed_val = None
         rows.append(
             {
                 "job_id": j["job_id"],
@@ -2262,7 +2361,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "turn": j.get("current_turn", 1),
                 "wake_count": j.get("wake_count", 0),
                 "max_wakes": j.get("max_wakes", 0),
-                "elapsed_s": j.get("elapsed_s"),
+                "elapsed_s": elapsed_val,
+                "live_elapsed": live_elapsed,
+                "error_message": j.get("error_message"),
                 "session_id": j.get("session_id"),
                 "branch": j.get("branch"),
                 "commits_ahead": gv.get("commits_ahead"),
@@ -2295,7 +2396,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     str(r["turn"]),
                     str(r["commits_ahead"] if r["commits_ahead"] is not None else "-"),
                     str(r["dirty_files"] if r["dirty_files"] is not None else "-"),
-                    f"{r['elapsed_s']}s" if r["elapsed_s"] is not None else "-",
+                    f"{r['elapsed_s']}s{'*' if r.get('live_elapsed') else ''}" if r["elapsed_s"] is not None else "-",
                 ]
                 for r in rows
             ]
@@ -2713,6 +2814,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "final_message": final_msg_path.read_text(encoding="utf-8", errors="replace")
         if final_msg_path.is_file()
         else "",
+        "error_message": (turn_result or {}).get("error_message") or job_compact.get("error_message"),
         "git_verification": live_git,
     }
     print(json.dumps(payload, indent=2))
@@ -3192,9 +3294,32 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _normalize_leading_global_flags(argv: list[str]) -> list[str]:
+    """Allow --cwd, --state-dir, --harnesses-file to appear before the subcommand."""
+    global_opts = ("--cwd", "--state-dir", "--harnesses-file")
+    leading: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-h", "--help"):
+            return argv
+        if any(tok.startswith(f"{opt}=") for opt in global_opts):
+            leading.append(tok)
+            i += 1
+            continue
+        if tok in global_opts and i + 1 < len(argv):
+            leading.extend([tok, argv[i + 1]])
+            i += 2
+            continue
+        break
+    if leading and i < len(argv):
+        return [argv[i], *leading, *argv[i + 1 :]]
+    return argv
+
+
 def main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(_normalize_leading_global_flags(sys.argv[1:]))
     return args.func(args)
 
 
